@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""gpu-job -- memory admission gate + watchdog for anything that loads a model (or burns cores) outside vLLM.
+
+  gpu-job --need 20G [--margin 12G] [--wait 1800] [--floor 8G] [--label name] [--cpus N] [--fast-cores]
+          [--exclusive | --when-idle | --filler | --measure SECS] -- cmd args...
+
+WHY: GB10 memory is unified. GPU allocations are invisible to RSS and to cgroup limits, so neither the kernel OOM
+killer nor `MemoryMax=` can save the box -- an overcommit wedges the whole machine (hard power cycle). A vLLM server's
+share is fixed no matter how many requests run, so an image/video job either fits in what is left or it must not
+start. 2026-09-26: an agent launched a 31 GiB bf16 image-model job four times in a row into ~40 GiB free; the last one
+was SIGKILLed. This gate is the only protection that works here: check BEFORE loading, and kill our own job if memory
+falls toward the floor while it runs.
+
+  --need    memory the job will take at peak (weights + activations). Be honest; overstate.
+  --margin  headroom that must remain after --need (default 12G).
+  --wait    seconds to queue for room before giving up (default 1800, --measure 900; 0 = fail immediately).
+  --floor   watchdog: if MemAvailable drops below this while running, the job is killed (default 8G).
+  --cpus N  also queue until N cores are free: the 1-min load average + N must fit in the machine's cores, and so must
+            the --cpus of the other running jobs + N (2026-12-01).
+  --fast-cores  pin the job to the fastest cores (read from sysfs cpuinfo_max_freq; on GB10 the ten Cortex-X925 at
+            3.9 GHz -- the other ten are A725 at 2.8 GHz, so an unpinned benchmark's speed depends on where the
+            scheduler puts it). Use for timing runs. `docker run` / `podman run` commands are pinned with
+            --cpuset-cpus instead (taskset does not reach containers); other docker verbs are refused. A docker call
+            hidden inside `bash -c` or a script is NOT pinned: put --cpuset-cpus on it yourself and record the cpuset.
+
+Exit codes: the job's own code; 75 = no room within --wait (nothing was started); 137 = killed by the watchdog;
+124 = --measure cap reached; 143 = evicted (SIGTERM). Neither 75 nor 137 should be retried until memory has changed.
+
+TRULY FREE PAGES (2026-10-02): the GB10 driver needs truly free pages for a new CUDA context and does not wait for
+page-cache reclaim. Before admitting, MemFree must be >= min(need, 8G) + 4G; if not, evict-file-cache drops big files'
+cached pages (no sudo) and the job queues until it is.
+
+CONCURRENCY (2026-10-01): the global flock is held only during ADMISSION. Admitted jobs are recorded in a reservation
+ledger; a new job is admitted only if
+    MemAvailable - sum(unclaimed --need of running jobs) >= --need + --margin
+and fewer than GPU_JOB_MAX (default 4) jobs are running. Since 2026-12-02 each reservation counts only its unclaimed
+part: --need minus what the job's process tree measurably holds now (GPU memory + anonymous RSS), because that part
+already shows in MemAvailable. A still-loading job has claimed little, so it keeps nearly its full reservation (the
+race the old whole-job lock prevented). If the measurement fails, the full --need is counted (errs safe).
+Each job keeps its own watchdog; if MemAvailable hits the floor, every running gpu-job kills its job.
+--exclusive / --when-idle jobs also take a second lock for their whole run, so lane holds never overlap
+(the proxy hold is a single lease and one job's release would end another's hold).
+
+GPU SCHEDULING (so GPU jobs and vLLM background lanes never compete for the GPU at once):
+  --exclusive   after admission, ask the priority proxy (GPU_JOB_PROXY) to HOLD background lanes: new lane requests
+                queue (not fail), running ones get --drain seconds (default 60) to finish, then are preempted and
+                transparently retried after the job. Foreground (/priority) is never held. The hold is a heartbeat
+                lease (5-min TTL renewed every 60s), released when the job ends, so a crashed gpu-job frees the lanes
+                within 5 min. Use for jobs someone is waiting on.
+  --when-idle   wait (up to --wait) until the lane pool has been empty for 60s, then run exclusively.
+                Use for batch/background GPU work so it never slows the lanes.
+If the proxy is unreachable the job still runs (memory gate intact) and says so in the log.
+
+FILLER CLASS (2026-11-23, see docs/DESIGN.md): --filler marks a job as the lowest priority on the box (gpu-feeder's
+background work). A filler job:
+  - is admitted only if no non-filler job is running or queued, and never holds the lanes (a non-filler that is
+    over 5 min old and holds < 1 GiB of GPU memory, e.g. a placeholder, does not count; 2026-11-28);
+  - is recorded in the ledger as evictable, with its child pid (gpu-feeder freezes/thaws that process group);
+  - is EVICTED by any non-filler gpu-job that cannot be admitted: SIGCONT + SIGTERM, up to --grace seconds to
+    checkpoint (default 45), then SIGKILL; the non-filler re-measures and admits with fresh numbers;
+  - has a higher watchdog floor (default 14G): below it the job is evicted the same graceful way (SIGKILL at once
+    if MemAvailable < 10G). Exit code is 143 when evicted, like any SIGTERM'd gpu-job.
+Non-filler jobs that queue for memory leave a marker in <state>/gpu-job.queued/ so nothing new gets in ahead of them.
+
+MEASUREMENT CLASS (2026-12-02): --measure SECS runs a timing/throughput job with the GPU to itself.
+  - No priority: it waits for every running non-filler gpu-job to FINISH (nothing is stopped for it). Fillers are
+    evicted (they checkpoint). It implies --exclusive, so background vLLM lanes are held too.
+  - Queue position: --wait may be up to 3600 s (default 900), but NEW non-filler gpu-jobs queue behind it only during
+    the LAST 900 s of that wait; before that it waits like anyone else and a newcomer may take a gap. So a benchmark
+    delays newcomers by at most 15 min of waiting plus its run. Behind a long job, set --wait so its last 15 min cover
+    the neighbour's expected end (e.g. 40 min left -> --wait 2700). No gap in time -> rc 75.
+  - While it runs, every other gpu-job (filler or not) is refused admission and queues.
+  - Hard cap: SECS (60..1800). At the cap the job gets SIGTERM, then SIGKILL 10 s later, rc 124.
+  - Lease lapse: if the lane hold is lost mid-run (proxy restarted, or renewals failed for a full TTL), the log says
+    HOLD LAPSED at +Ns, the file named by GPU_JOB_HOLD_STATUS changes from "held" to "lapsed <epoch>" (GPU_JOB_EXCLUSIVE
+    in the env cannot change after exec; poll the file before reporting), and a --measure job that would have exited 0
+    exits 75 instead.
+  - Not excluded: vLLM foreground requests and processes that bypass gpu-job; record GPU utilisation yourself before
+    and during the run if the number will be published.
+
+ENV passed to the job: GPU_JOB_ACTIVE=1 (nested tools can tell they are already admitted), GPU_JOB_FILLER,
+GPU_JOB_EXCLUSIVE (1 only if the proxy hold actually took), GPU_JOB_MEASURE, GPU_JOB_LABEL (= --label; name containers
+from it, e.g. `--name "${GPU_JOB_LABEL:-$(basename $0)}-$$"`, so the name says who launched it), GPU_JOB_HOLD_STATUS
+(path of a file reading none | held | lapsed <epoch>: the live state of this job's lane hold).
+
+CONFIG (environment):
+  KSB_STATE_DIR          lock, ledger, log, queue markers (default ~/.local/state/keep-spark-busy)
+  GPU_JOB_MAX            max concurrent gpu-jobs (default 4)
+  GPU_JOB_PROXY          priority proxy base URL (default http://127.0.0.1:8889)
+  KSB_ADMIN_TOKEN_FILE   file holding the proxy admin token (default ~/.config/keep-spark-busy/admin-token)
+  GPU_JOB_EVICT_CMD      page-cache evictor (default: evict-file-cache next to this script)
+  GPU_JOB_PRESSURE       0 disables the anonymous-memory "pressure" reclaim step (default 1)
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import threading
+import urllib.request
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path(os.environ.get("KSB_STATE_DIR", Path.home() / ".local/state/keep-spark-busy")).expanduser()
+LOCK = STATE / "gpu-job.lock"                    # admission only
+EXCL_LOCK = STATE / "gpu-job.exclusive.lock"     # whole run, lane-holding jobs
+LEDGER = STATE / "gpu-job.ledger.json"
+MAX_JOBS = int(os.environ.get("GPU_JOB_MAX", "4"))
+LOG = STATE / "gpu-job.log"
+GiB = 1024 ** 3
+PROXY = os.environ.get("GPU_JOB_PROXY", "http://127.0.0.1:8889").rstrip("/")
+ADMIN_TOKEN_FILE = Path(os.environ.get("KSB_ADMIN_TOKEN_FILE",
+                                       Path.home() / ".config/keep-spark-busy/admin-token")).expanduser()
+HOLD_TTL, HOLD_RENEW = 300, 60
+CHILD: subprocess.Popen | None = None
+NCPU = os.cpu_count() or 1
+
+
+def _fast_cores() -> str:
+    """CPU ids of the fastest cores (GB10: the ten X925s at 3.9 GHz), read from sysfs, as a taskset list."""
+    freq = {}
+    for d in Path("/sys/devices/system/cpu").glob("cpu[0-9]*"):
+        try:
+            freq[int(d.name[3:])] = int((d / "cpufreq/cpuinfo_max_freq").read_text())
+        except (OSError, ValueError):
+            pass
+    if not freq:
+        return f"0-{NCPU - 1}"
+    top = max(freq.values())
+    return ",".join(str(c) for c in sorted(c for c, f in freq.items() if f == top))
+
+
+FAST_CORES = _fast_cores()
+QUEUED_DIR = STATE / "gpu-job.queued"
+MEASURE_DIR = STATE / "gpu-job.measure-queued"  # waiting --measure jobs (pid files)
+MEASURE_MAX, MEASURE_WAIT_MAX, MEASURE_HOLD_Q = 1800, 3600, 900
+HOLD_STATUS_DIR = STATE / "gpu-job.hold"  # <pid>: none | held | lapsed <epoch>
+FILLER_FLOOR, FILLER_HARD_FLOOR = 14 * GiB, 10 * GiB
+IS_FILLER, GRACE = False, 45
+
+
+def size(s: str) -> int:
+    s = s.strip().upper().rstrip("B").rstrip("I")
+    mult = {"G": GiB, "M": 1024 ** 2, "T": 1024 ** 4}.get(s[-1:], None)
+    return int(float(s[:-1]) * mult) if mult else int(float(s) * GiB)
+
+
+def avail() -> int:
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError("MemAvailable missing from /proc/meminfo")
+
+
+def memfree() -> int:
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemFree:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+FREE_HEADROOM = 4 * GiB
+FREE_CAP = 8 * GiB   # truly-free target = min(need, 8G) + 4G: covers CUDA context setup (what failed 2026-10-02)
+                     # without blocking big jobs that past runs show the driver can grow into
+
+
+def free_target(need: int) -> int:
+    return min(need, FREE_CAP) + FREE_HEADROOM
+EVICT = Path(os.environ.get("GPU_JOB_EVICT_CMD", Path(__file__).resolve().parent / "evict-file-cache"))
+PRESSURE = os.environ.get("GPU_JOB_PRESSURE", "1") != "0"
+
+
+def ensure_free(need: int, label: str) -> bool:
+    """GB10 driver allocates from truly FREE pages and won't wait for page-cache reclaim (NV_ERR_NO_MEMORY with
+    'available' 59G but MemFree 3G, 2026-10-02). If MemFree is short, drop big files' cached pages (no sudo)."""
+    want = free_target(need)
+    if memfree() >= want:
+        return True
+    before = memfree()
+    try:
+        subprocess.run([str(EVICT)], capture_output=True, timeout=180)
+    except (subprocess.SubprocessError, OSError) as e:
+        log(f"EVICT [{label}] failed: {e}")
+    after = memfree()
+    # Root-owned cache (disk buffers, Docker/Ollama files) can't be fadvised. If plenty is "available", briefly
+    # allocate and touch anonymous memory so the kernel itself reclaims that cache, then release it.
+    # 2026-11-23: was "avail >= want + 16G", which never held at ~27G available, so big jobs were refused with plenty of
+    # reclaimable cache. Now: press only by the deficit (+2G) and only if MemAvailable stays >= 14G while pressing.
+    press = min(16 * GiB, want - after + 2 * GiB)
+    if PRESSURE and after < want and avail() - press >= 14 * GiB:
+        code = ("import mmap,sys\nn=int(sys.argv[1]);m=mmap.mmap(-1,n)\n"
+                "for i in range(0,n,4096): m[i]=1\nm.close()")
+        try:
+            subprocess.run([sys.executable, "-c", code, str(press)], timeout=120, capture_output=True)
+        except (subprocess.SubprocessError, OSError) as e:
+            log(f"PRESSURE [{label}] failed: {e}")
+        log(f"PRESSURE [{label}] touched {g(press)} to make the kernel reclaim cache; MemFree {g(after)} -> {g(memfree())}")
+        after = memfree()
+    log(f"EVICT [{label}] MemFree {g(before)} -> {g(after)} (want {g(want)} truly free for the driver)")
+    return after >= want
+
+
+def g(n: int) -> str:
+    return f"{n / GiB:.1f}G"
+
+
+def log(msg: str) -> None:
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}"
+    print(f"gpu-job: {msg}", file=sys.stderr, flush=True)
+    try:
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def ledger_read() -> list[dict]:
+    """Live reservations (entries whose gpu-job process is gone are dropped). Call under LOCK."""
+    try:
+        rows = json.loads(LEDGER.read_text())
+    except (OSError, ValueError):
+        rows = []
+    return [r for r in rows if isinstance(r, dict) and _alive(int(r.get("pid", 0)))]
+
+
+def _tree_used(roots: set[int]) -> dict[int, int]:
+    """Bytes each root pid's process tree holds right now: GPU memory + RssAnon + RssShmem. Raises on any doubt."""
+    parent = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                st = open(f"/proc/{d}/stat").read()
+                parent[int(d)] = int(st.rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                pass
+    def root_of(pid):
+        for _ in range(64):
+            if pid in roots:
+                return pid
+            pid = parent.get(pid, 0)
+            if pid <= 1:
+                return None
+        return None
+    used = {r: 0 for r in roots}
+    q = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                       capture_output=True, text=True, timeout=5, check=True).stdout
+    for line in q.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue                                   # e.g. "[N/A]": unattributed, so that job keeps its reservation
+        pid, mib = parts[:2]
+        r = root_of(int(pid))
+        if r is not None and mib.isdigit():
+            used[r] += int(mib) * 1024 ** 2
+    for pid in parent:
+        r = root_of(pid)
+        if r is None:
+            continue
+        try:
+            for line in open(f"/proc/{pid}/status"):
+                if line.startswith(("RssAnon:", "RssShmem:")):
+                    used[r] += int(line.split()[1]) * 1024
+        except OSError:
+            pass
+    return used
+
+
+def reserved_now(rows: list[dict]) -> int:
+    """Memory still promised to running jobs but not yet claimed by them. Full --need on any measurement failure."""
+    full = sum(int(r["need"]) for r in rows)
+    if not rows:
+        return 0
+    try:
+        used = _tree_used({int(r["pid"]) for r in rows})
+        return sum(max(0, int(r["need"]) - used.get(int(r["pid"]), 0)) for r in rows)
+    except Exception:
+        return full
+
+
+def ledger_write(rows: list[dict]) -> None:
+    tmp = LEDGER.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rows, indent=1))
+    tmp.replace(LEDGER)
+
+
+def ledger_remove(pid: int) -> None:
+    try:
+        with open(LOCK, "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            ledger_write([r for r in ledger_read() if int(r["pid"]) != pid])
+    except OSError:
+        pass  # a dead pid is pruned on the next read anyway
+
+
+def ledger_set_child(pid: int, child: int) -> None:
+    try:
+        with open(LOCK, "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            rows = ledger_read()
+            for r in rows:
+                if int(r["pid"]) == pid:
+                    r["child"] = child
+            ledger_write(rows)
+    except OSError:
+        pass
+
+
+IDLE_GRACE_S, IDLE_GPU_MIB = 300, 1024
+
+
+def _descendants(pid: int) -> set[int]:
+    kids: dict[int, list[int]] = {}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                pp = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                kids.setdefault(pp, []).append(int(d.name))
+            except (OSError, IndexError, ValueError):
+                pass
+    out, todo = set(), [pid]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            if c not in out:
+                out.add(c)
+                todo.append(c)
+    return out
+
+
+def blocking_nonfillers(rows: list[dict]) -> list[dict]:
+    """Non-filler jobs that should keep fillers out: started < 5 min ago, or holding >= 1 GiB of GPU memory.
+    A registered job that sits at 0 GPU (e.g. a placeholder `sleep 86400`) idled the GPU for hours on
+    2026-11-28; gpu-feeder already ignored such jobs, gpu-job did not. If nvidia-smi fails, every job blocks."""
+    nf = [r for r in rows if not r.get("filler")]
+    if any(r.get("measure") for r in nf):
+        return nf                    # a measurement lease always keeps fillers out
+    now = time.time()
+    if not nf or all(now - float(r.get("start", now)) < IDLE_GRACE_S for r in nf):
+        return nf
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=5, check=True).stdout
+        gpu = {int(p) for p, m in (l.split(",") for l in out.strip().splitlines() if "," in l) if float(m) >= IDLE_GPU_MIB}
+    except Exception:  # noqa: BLE001
+        return nf
+    return [r for r in nf if now - float(r.get("start", now)) < IDLE_GRACE_S
+            or ({int(r["pid"])} | _descendants(int(r["pid"]))) & gpu]
+
+
+def queued_mark(on: bool) -> None:
+    f = QUEUED_DIR / str(os.getpid())
+    try:
+        if on:
+            QUEUED_DIR.mkdir(parents=True, exist_ok=True)
+            f.write_text(str(time.time()))
+        else:
+            f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def queued_others() -> list[int]:
+    out = []
+    try:
+        for f in QUEUED_DIR.iterdir():
+            if f.name.isdigit() and int(f.name) != os.getpid():
+                if _alive(int(f.name)):
+                    out.append(int(f.name))
+                else:
+                    f.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return out
+
+
+def measure_mark(on: bool) -> None:
+    f = MEASURE_DIR / str(os.getpid())
+    try:
+        if on:
+            MEASURE_DIR.mkdir(parents=True, exist_ok=True)
+            f.write_text(str(time.time()))
+        else:
+            f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def measure_waiting_others() -> list[int]:
+    out = []
+    try:
+        for f in MEASURE_DIR.iterdir():
+            if f.name.isdigit() and int(f.name) != os.getpid():
+                if _alive(int(f.name)):
+                    out.append(int(f.name))
+                else:
+                    f.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return out
+
+
+def evict_fillers(rows: list[dict], label: str, wait_s: int = 75) -> None:
+    """SIGTERM every filler gpu-job (each one checkpoints its own job), then wait for them to leave the ledger."""
+    pids = [int(r["pid"]) for r in rows if r.get("filler")]
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    log(f"EVICT-FILLER [{label}] asked {len(pids)} filler job(s) to checkpoint and exit: {pids}")
+    t_end = time.time() + wait_s
+    while time.time() < t_end and any(_alive(p) for p in pids):
+        time.sleep(1)
+    left = [p for p in pids if _alive(p)]
+    if left:
+        log(f"EVICT-FILLER [{label}] still alive after {wait_s}s: {left}")
+
+
+def proxy(path: str, method: str = "GET") -> dict:
+    req = urllib.request.Request(PROXY + path, method=method)
+    if path.startswith("/admin/"):
+        req.add_header("x-admin-token", ADMIN_TOKEN_FILE.read_text().strip())
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+class GpuHold:
+    """Heartbeat lease on the proxy's background admission. Always release() in finally."""
+
+    def __init__(self, label: str) -> None:
+        self.label, self.ok, self._stop = label, False, threading.Event()
+        self.lapsed_at: float | None = None   # first moment the lease was known to be gone mid-run
+        self.t_start = time.time()
+        self.status = HOLD_STATUS_DIR / str(os.getpid())
+        self._status("none")
+        self._t = threading.Thread(target=self._renew, daemon=True)
+
+    def acquire(self, drain: int) -> None:
+        try:
+            proxy(f"/admin/gpu-hold?ttl={HOLD_TTL}&owner=gpu-job:{self.label}", "POST")
+        except Exception as e:  # noqa: BLE001 -- never block GPU work on the proxy
+            log(f"HOLD [{self.label}] proxy unreachable ({e}); running WITHOUT pausing lanes")
+            return
+        self.ok = True
+        self.last_ok = time.time()
+        self._status("held")
+        self._t.start()
+        t0, bg = time.time(), -1
+        while time.time() - t0 < drain:
+            bg = proxy("/healthz").get("background_active", 0)
+            if bg == 0:
+                break
+            time.sleep(2)
+        if bg:
+            n = proxy("/admin/gpu-preempt-background", "POST").get("preempted", 0)
+            log(f"HOLD [{self.label}] {n} lane request(s) still running after {drain}s; preempted (they retry after)")
+            t1 = time.time()
+            while time.time() - t1 < 15 and proxy("/healthz").get("background_active", 0):
+                time.sleep(1)
+        log(f"HOLD [{self.label}] lanes paused after {time.time() - t0:.0f}s drain")
+
+    def _status(self, state: str) -> None:
+        try:
+            HOLD_STATUS_DIR.mkdir(parents=True, exist_ok=True)
+            self.status.write_text(state + "\n")
+        except OSError:
+            pass
+
+    def _lapse(self, why: str) -> None:
+        if self.lapsed_at is None:
+            self.lapsed_at = time.time()
+            self._status(f"lapsed {self.lapsed_at:.0f}")
+            log(f"HOLD LAPSED [{self.label}] at +{self.lapsed_at - self.t_start:.0f}s: {why}; background lanes may "
+                "have run since (the lease is not re-trusted for the rest of this job)")
+
+    def _renew(self) -> None:
+        """Heartbeat. The lease counts as LAPSED (2026-12-02) if the proxy shows it is not ours before a renew
+        (proxy restarted or lease expired), or if renewals have failed for a full TTL."""
+        owner = f"gpu-job:{self.label}"
+        while not self._stop.wait(HOLD_RENEW):
+            try:
+                h = proxy("/healthz")
+                if not h.get("held") or h.get("hold_owner") != owner:
+                    self._lapse(f"proxy shows the hold as {h.get('hold_owner') or 'not held'}")
+            except Exception:  # noqa: BLE001 -- the renew below decides
+                pass
+            try:
+                proxy(f"/admin/gpu-hold?ttl={HOLD_TTL}&owner={owner}", "POST")
+                self.last_ok = time.time()
+            except Exception as e:  # noqa: BLE001
+                log(f"HOLD [{self.label}] renew failed: {e}")
+                if time.time() - self.last_ok >= HOLD_TTL:
+                    self._lapse(f"no successful renew for {time.time() - self.last_ok:.0f}s (TTL {HOLD_TTL}s)")
+
+    def release(self) -> None:
+        try:
+            self.status.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if not self.ok:
+            return
+        self._stop.set()
+        self.ok = False
+        try:
+            proxy("/admin/gpu-release", "POST")
+            log(f"HOLD [{self.label}] released; lanes resume")
+        except Exception as e:  # noqa: BLE001
+            log(f"HOLD [{self.label}] release failed ({e}); lease lapses within {HOLD_TTL}s")
+
+
+def wait_for_idle(label: str, deadline: float, quiet: int = 60) -> bool:
+    """True once the lane pool (background active + waiting) has been empty for `quiet` seconds."""
+    since, announced = None, False
+    while time.time() < deadline:
+        try:
+            h = proxy("/healthz")
+            idle = not h.get("background_active") and not h.get("background_waiters")
+        except Exception:  # noqa: BLE001
+            idle = True  # no proxy, no lanes to protect
+        if idle:
+            since = since or time.time()
+            if time.time() - since >= quiet:
+                return True
+        else:
+            since = None
+            if not announced:
+                log(f"IDLE-WAIT [{label}] lanes busy; waiting for the pool to be empty for {quiet}s")
+                announced = True
+        time.sleep(5)
+    return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("--need", required=True, type=size)
+    ap.add_argument("--margin", default="12G", type=size)
+    ap.add_argument("--wait", default=None, type=int)
+    ap.add_argument("--floor", default=None, type=size)
+    ap.add_argument("--label", default="")
+    ap.add_argument("--exclusive", action="store_true", help="pause vLLM background lanes while the job runs")
+    ap.add_argument("--when-idle", action="store_true", help="wait for an empty lane pool, then run exclusively")
+    ap.add_argument("--drain", default=60, type=int, help="seconds to let running lane requests finish")
+    ap.add_argument("--filler", action="store_true", help="lowest priority, evictable (gpu-feeder background work)")
+    ap.add_argument("--grace", default=45, type=int, help="filler: seconds to checkpoint after SIGTERM")
+    ap.add_argument("--cpus", default=0, type=int, help="also queue until this many cores are free")
+    ap.add_argument("--fast-cores", action="store_true", help="pin to the fastest cores (benchmarks)")
+    ap.add_argument("--measure", default=0, type=int, metavar="SECS",
+                    help="measurement lease: GPU to itself, hard cap SECS (60..1800); waits, never preempts")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd:
+        ap.error("no command given (put it after --)")
+    if not 0 <= a.cpus <= NCPU:
+        ap.error(f"--cpus must be 0..{NCPU}")
+    label = a.label or Path(cmd[0]).name
+    if a.fast_cores:
+        # taskset never reaches container processes (dockerd starts them, not us), so pin the container itself.
+        exe = os.path.basename(cmd[0]) if cmd else ""
+        if exe in ("docker", "podman"):
+            verb = next((i for i, x in enumerate(cmd[1:6], 1) if x in ("run", "create")), None)
+            if verb is None:
+                log(f"REFUSED [{label}] --fast-cores cannot pin `{exe} {cmd[1] if len(cmd) > 1 else ''}`: only "
+                    f"`{exe} run` can be pinned (via --cpuset-cpus). Nothing was started.")
+                return 2
+            if not any(x.startswith("--cpuset-cpus") for x in cmd):
+                cmd = [*cmd[:verb + 1], f"--cpuset-cpus={FAST_CORES}", *cmd[verb + 1:]]
+            log(f"[{label}] --fast-cores: container pinned with --cpuset-cpus={FAST_CORES}")
+        else:
+            cmd = ["taskset", "-c", FAST_CORES, *cmd]
+    global IS_FILLER, GRACE
+    IS_FILLER, GRACE = a.filler, a.grace
+    if a.filler and (a.exclusive or a.when_idle):
+        ap.error("--filler cannot hold the lanes (--exclusive / --when-idle)")
+    if a.measure:
+        if a.filler:
+            ap.error("--measure and --filler are opposites")
+        if not 60 <= a.measure <= MEASURE_MAX:
+            ap.error(f"--measure SECS must be 60..{MEASURE_MAX}")
+        a.exclusive = True
+        a.wait = min(900 if a.wait is None else a.wait, MEASURE_WAIT_MAX)
+    if a.wait is None:
+        a.wait = 1800
+    if a.floor is None:
+        a.floor = FILLER_FLOOR if a.filler else 8 * GiB
+    want = a.need + a.margin
+
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(LOCK, "w")
+    deadline = time.time() + a.wait
+    excl = None
+    if a.exclusive or a.when_idle:  # lane-holding jobs never overlap each other
+        excl = open(EXCL_LOCK, "w")
+        waited = False
+        while True:
+            try:
+                fcntl.flock(excl, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    log(f"REFUSED [{label}] another exclusive gpu-job held the lanes for {a.wait}s. Nothing was started.")
+                    return 75
+                if not waited:
+                    log(f"QUEUED [{label}] another exclusive gpu-job is holding the lanes")
+                    waited = True
+                time.sleep(5)
+    if a.when_idle and not wait_for_idle(label, deadline):
+        log(f"REFUSED [{label}] lane pool never went idle within {a.wait}s. Nothing was started.")
+        return 75
+    announced = False
+    if not a.filler:
+        queued_mark(True)
+    while True:
+        if a.measure and time.time() >= deadline - MEASURE_HOLD_Q:
+            measure_mark(True)      # newcomers queue behind us only in the last 15 min of our wait (idempotent)
+        why = ""
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            have = avail()
+            rows = ledger_read()
+            reserved = reserved_now(rows)
+            fits = have - reserved >= want and len(rows) < MAX_JOBS
+            cpu_why = ""
+            if a.cpus:
+                load1 = os.getloadavg()[0]
+                cpus_held = sum(int(r.get("cpus", 0)) for r in rows if not r.get("filler"))
+                if cpus_held + a.cpus > NCPU:
+                    cpu_why = f"--cpus {a.cpus}: {cpus_held} of {NCPU} cores already held by running gpu-jobs"
+                elif load1 + a.cpus > NCPU:
+                    cpu_why = f"--cpus {a.cpus}: load average {load1:.1f} on {NCPU} cores leaves no room"
+            # `fits` stays memory-only: a job waiting for cores must not evict the filler for memory it doesn't need.
+            if a.filler and (queued_others() or blocking_nonfillers(rows)):
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                log(f"REFUSED [{label}] filler: a non-filler gpu-job is running or queued. Nothing was started.")
+                return 75
+            meas_row = next((r for r in rows if r.get("measure")), None)
+            if meas_row and not a.measure:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                if a.filler:
+                    log(f"REFUSED [{label}] filler: measurement lease held. Nothing was started.")
+                    return 75
+                why = (f"measurement lease [{meas_row.get('label')}] holds the GPU until "
+                       f"{time.strftime('%H:%M:%S', time.localtime(float(meas_row.get('until', 0))))} at the latest")
+            elif not a.measure and not a.filler and measure_waiting_others():
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                why = "a --measure job is queued ahead (it waits at most 15 min for the running jobs to finish)"
+            elif a.measure and any(r.get("filler") for r in rows):
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                evict_fillers(rows, label)
+                continue
+            elif a.measure and [r for r in rows if not r.get("filler")]:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                busy = [r for r in rows if not r.get("filler")]
+                why = (f"measurement waits for {len(busy)} running gpu-job(s) to finish: "
+                       + ", ".join(str(r.get("label")) for r in busy)[:200])
+            elif not a.filler and not fits and any(r.get("filler") for r in rows):
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                evict_fillers(rows, label)
+                continue                               # re-measure with the filler's memory returned
+            elif fits and not cpu_why and memfree() < free_target(a.need):
+                fcntl.flock(lock, fcntl.LOCK_UN)       # evicting takes ~30 s; don't block other admissions
+                if ensure_free(a.need, label):
+                    continue                           # re-admit under the lock with fresh numbers
+                why = (f"MemFree {g(memfree())} < {g(free_target(a.need))} even after evicting file cache "
+                       "(the GPU driver needs truly free pages)")
+            elif fits and not cpu_why:
+                row = {"pid": os.getpid(), "label": label, "need": a.need, "start": time.time(),
+                       "filler": bool(a.filler), "cpus": a.cpus}
+                if a.measure:
+                    row.update(measure=True, until=time.time() + a.measure)
+                rows.append(row)
+                ledger_write(rows)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                queued_mark(False)
+                measure_mark(False)
+                break
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            if why:
+                pass
+            elif cpu_why and have - reserved >= want:
+                why = cpu_why
+            elif len(rows) >= MAX_JOBS:
+                why = f"{len(rows)} gpu-jobs already running (max {MAX_JOBS})"
+            else:
+                why = (f"need {g(a.need)} + margin {g(a.margin)} = {g(want)}, available {g(have)}"
+                       f" minus {g(reserved)} still unclaimed (of {g(sum(int(r['need']) for r in rows))} requested)"
+                       f" by {len(rows)} running job(s)")
+        except BlockingIOError:  # admission takes milliseconds: retry fast, don't count it as queueing
+            if time.time() >= deadline:
+                why = "admission lock busy"
+            else:
+                time.sleep(0.1)
+                continue
+        if time.time() >= deadline:
+            queued_mark(False)
+            measure_mark(False)
+            log(f"REFUSED [{label}] {why}; waited {a.wait}s. Nothing was started. " +
+                ("Do not retry until the box is less busy (or ask for fewer --cpus)." if why.startswith("--cpus")
+                 else "Do not retry until memory frees up (or use a smaller/quantized model)."))
+            return 75
+        if not announced:
+            log(f"QUEUED [{label}] {why}; waiting up to {a.wait}s")
+            announced = True
+        time.sleep(max(1, min(5, deadline - time.time())))
+
+    hold = GpuHold(label)
+    # Release the hold even if we are killed politely (SIGTERM from a timeout, Ctrl-C).
+    def _bail(signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # an evictor may signal twice; never re-enter
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if CHILD is not None and CHILD.poll() is None:  # the job runs in its own session; stop it too
+            stop_child(CHILD, label, GRACE if IS_FILLER else 3)
+            log(f"END [{label}] terminated by signal {signum}; job stopped (job rc={CHILD.returncode})")
+        hold.release()
+        ledger_remove(os.getpid())
+        measure_mark(False)
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, _bail)
+    signal.signal(signal.SIGINT, _bail)
+    queued_mark(False)
+    try:
+        if a.exclusive or a.when_idle:
+            hold.acquire(a.drain)
+        a.lanes_held = hold.ok  # exported as GPU_JOB_EXCLUSIVE: 1 only if the proxy hold actually took
+        a.hold = hold
+        return run(cmd, a, label)
+    finally:
+        hold.release()
+        ledger_remove(os.getpid())
+
+
+def stop_child(p: subprocess.Popen, label: str, grace: int) -> None:
+    """SIGCONT (a frozen filler can't handle SIGTERM) + SIGTERM the job's group; SIGKILL after `grace` seconds,
+    or at once if memory is falling toward the hard floor."""
+    try:
+        os.killpg(p.pid, signal.SIGCONT)
+        os.killpg(p.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    t_end = time.time() + grace
+    while p.poll() is None and time.time() < t_end:
+        if avail() < FILLER_HARD_FLOOR:
+            log(f"WATCHDOG [{label}] available {g(avail())} < {g(FILLER_HARD_FLOOR)} during checkpoint; SIGKILL now")
+            break
+        time.sleep(0.5)
+    if p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+
+
+def keep_free(need: int, label: str, stop: threading.Event, secs: int = 180) -> None:
+    """For the job's first `secs` seconds (imports, data loading, CUDA context creation) keep MemFree at the target:
+    a job that reads a big file after admission refills page cache right before its context is created."""
+    t_end = time.time() + secs
+    while not stop.wait(2) and time.time() < t_end:
+        if memfree() < free_target(need):
+            ensure_free(need, label + "/startup")
+
+
+def run(cmd: list[str], a: argparse.Namespace, label: str) -> int:
+    log(f"START [{label}] need {g(a.need)}, available {g(avail())}, floor {g(a.floor)}, "
+        f"running gpu-jobs incl. this {len(ledger_read())}: {' '.join(cmd)[:300]}")
+    t0 = time.time()
+    # GPU_JOB_ACTIVE tells wrapper shims (and nested pythons) this job is already admitted.
+    # GPU_JOB_EXCLUSIVE=1 means background lanes were really paused for this run (asked for AND the proxy hold took);
+    # 0 otherwise, including an --exclusive job whose proxy was unreachable. For recording run conditions.
+    global CHILD
+    p = CHILD = subprocess.Popen(cmd, start_new_session=True, env={**os.environ, "GPU_JOB_ACTIVE": "1",
+                                                                    "GPU_JOB_FILLER": "1" if a.filler else "0",
+                                                                    "GPU_JOB_EXCLUSIVE": "1" if getattr(a, "lanes_held", False) else "0",
+                                                                    "GPU_JOB_MEASURE": "1" if a.measure else "0",
+                                                                    "GPU_JOB_LABEL": label,
+                                                                    "GPU_JOB_HOLD_STATUS": str(HOLD_STATUS_DIR / str(os.getpid()))})
+    ledger_set_child(os.getpid(), p.pid)
+    keeper_stop = threading.Event()
+    threading.Thread(target=keep_free, args=(a.need, label, keeper_stop), daemon=True).start()
+    killed = False
+    low = avail()
+    capped = False
+    while p.poll() is None:
+        if a.measure and not capped and time.time() - t0 > a.measure:
+            log(f"MEASURE [{label}] hit its {a.measure}s cap; stopping it so the GPU goes back to the queue")
+            stop_child(p, label, 10)
+            capped = True
+        have = avail()
+        low = min(low, have)
+        if have < a.floor and not killed:
+            log(f"WATCHDOG [{label}] available {g(have)} < floor {g(a.floor)} -- "
+                f"{'evicting filler' if a.filler else 'killing job'} to protect the box")
+            stop_child(p, label, a.grace if a.filler else 3)
+            killed = True
+        time.sleep(1)
+    keeper_stop.set()
+    rc = 137 if killed else 124 if capped else p.returncode
+    hold = getattr(a, "hold", None)
+    if hold is not None and hold.lapsed_at is not None:
+        log(f"HOLD LAPSED [{label}] at +{hold.lapsed_at - hold.t_start:.0f}s of this run (job rc={rc})")
+        if a.measure and rc == 0:
+            rc = 75                 # a measurement that lost its exclusivity is "box busy, not measured"
+    log(f"END [{label}] rc={rc} after {time.time() - t0:.0f}s, lowest available {g(low)}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

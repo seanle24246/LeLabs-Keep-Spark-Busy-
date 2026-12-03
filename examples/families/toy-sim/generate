@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Example feeder family generator.
+
+gpu-feeder runs this (cwd = this directory) whenever the family has fewer than 3 queued jobs. Print one JSON job
+spec per line; ids the feeder already knows are listed one per line in the file named by $FEEDER_KNOWN, so skip them.
+Spec keys: id (unique), family, need_gib (honest peak memory), cmd (argv list), cwd, disk_gib (optional),
+est_min (optional runtime estimate, used for the backlog alert), private (optional: hide the id in samples).
+"""
+import json
+import os
+import sys
+
+known_file = os.environ.get("FEEDER_KNOWN", "")
+known = set(open(known_file).read().split()) if os.path.exists(known_file) else set()
+HERE = os.path.dirname(os.path.abspath(__file__))
+emitted = 0
+for size in (2048, 4096, 8192):            # parameter sweep: grid size x seed
+    for seed in range(10):
+        jid = f"toy-n{size}-s{seed}"
+        if jid in known:
+            continue
+        print(json.dumps({"id": jid, "family": "toy-sim", "need_gib": 1, "disk_gib": 0.1, "est_min": 10,
+                          "cmd": [sys.executable, f"{HERE}/job.py", str(size), str(seed)], "cwd": HERE}))
+        emitted += 1
+        if emitted >= 3:                    # emit a few at a time; the feeder calls again when the queue runs low
+            raise SystemExit(0)

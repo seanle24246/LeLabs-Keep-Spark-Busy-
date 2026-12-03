@@ -1,0 +1,8 @@
+[Unit]
+Description=Run compute-audit --flag nightly
+
+[Timer]
+OnCalendar=*-*-* 23:55
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,6 @@
+[Unit]
+Description=compute-audit --flag: notify projects that ran heavy work outside the queue today
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/keep-spark-busy/bin/compute-audit --flag

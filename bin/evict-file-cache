@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""evict-file-cache -- free page cache WITHOUT sudo by telling the kernel we don't need big files' cached pages.
+
+WHY (2026-10-02): on GB10 the NVIDIA driver allocates GPU contexts from truly FREE pages and does not wait for page-cache
+reclaim. With MemFree ~3 GiB but ~58 GiB of cache ("available" 59 GiB) new CUDA contexts failed with NV_ERR_NO_MEMORY.
+posix_fadvise(DONTNEED) drops a file's clean cached pages; it needs only read access, no root. Nothing is deleted: the
+data stays on disk and is simply re-read next time.
+
+  evict-file-cache [--min-mb 64] [--dry-run] [--rescan] [dirs...]     (default: $KSB_EVICT_DIRS, else ~/models and
+                                                                      ~/.cache/huggingface)
+Prints how much MemFree rose. The file list from the last full walk is reused for 6 h (KSB_STATE_DIR).
+"""
+import os
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+
+
+def _paths(var, default):
+    raw = os.environ.get(var)
+    items = raw.split(":") if raw is not None else default
+    return [os.path.abspath(os.path.expanduser(x)).rstrip("/") for x in items if x.strip()]
+
+
+# Trees to walk for big files. Override with KSB_EVICT_DIRS (colon-separated).
+DEFAULT_DIRS = _paths("KSB_EVICT_DIRS", [f"{HOME}/models", f"{HOME}/.cache/huggingface"])
+SKIP_PARTS = ("/.git/", "/node_modules/", "/__pycache__/")
+# Never walk these (KSB_EVICT_SKIP, colon-separated): private folders the tool has no business opening.
+SKIP = tuple(_paths("KSB_EVICT_SKIP", []))
+# Agent worktrees/clones are code, not the big cached files this tool is for, and they made the walk take minutes.
+HEAVY_NAMES = ("-lanes", "-seats", "lane-", "seat-", "-worktree", "-live")
+# Keep the vLLM server's own weights cached (KSB_EVICT_KEEP, colon-separated; 2026-11-23): evicting them right before a
+# vLLM start made the start read 23 GB cold (~4 min wake instead of ~80 s). Under real pressure the kernel still
+# reclaims them.
+KEEP = tuple(_paths("KSB_EVICT_KEEP", []))
+PRIVATE = SKIP + KEEP
+
+
+def memfree():
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemFree:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+STATE = os.path.expanduser(os.environ.get("KSB_STATE_DIR", "~/.local/state/keep-spark-busy"))
+LIST = os.path.join(STATE, "evict-file-list.txt")
+LIST_MAX_AGE = 6 * 3600   # re-walk the trees at most every 6 h: each walk itself fills dentry/inode slab
+
+
+def cached_list(min_mb):
+    try:
+        if time.time() - os.path.getmtime(LIST) < LIST_MAX_AGE:
+            return [l.rstrip("\n") for l in open(LIST)]
+    except OSError:
+        pass
+    return None
+
+
+def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return
+    if "--list" not in argv and not any(a.startswith("/") for a in argv) and "--dry-run" not in argv and "--rescan" not in argv:
+        paths = cached_list(64)
+        if paths is not None:
+            paths = [q for q in paths if not any(q.startswith(x + "/") for x in PRIVATE)]
+            before, t0, n = memfree(), time.time(), 0
+            for p in paths:
+                try:
+                    fd = os.open(p, os.O_RDONLY)
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    finally:
+                        os.close(fd)
+                    n += 1
+                except OSError:
+                    continue
+            print(f"evict-file-cache: {n} listed files advised in {time.time() - t0:.1f}s; "
+                  f"MemFree {before / 2**30:.1f} -> {memfree() / 2**30:.1f} GiB")
+            return
+    found = []
+    dry = "--dry-run" in argv
+    min_mb = 64
+    if "--min-mb" in argv:
+        min_mb = int(argv[argv.index("--min-mb") + 1])
+    dirs = [a for a in argv if a.startswith("/")] or DEFAULT_DIRS
+    before, t0, n, total = memfree(), time.time(), 0, 0
+    for root in dirs:
+        for dp, dns, fns in os.walk(root, onerror=lambda e: None):
+            if any(p in dp + "/" for p in SKIP_PARTS) or any(dp == q or dp.startswith(q + "/") for q in PRIVATE):
+                dns[:] = []
+                continue
+            dns[:] = [d for d in dns if not d.startswith(".") and not any(h in d for h in HEAVY_NAMES)
+                      and os.path.join(dp, d) not in PRIVATE]
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.stat(p, follow_symlinks=False)
+                    if not os.path.isfile(p) or os.path.islink(p) or st.st_size < min_mb * 2**20:
+                        continue
+                    found.append(p)
+                    if dry:
+                        n += 1; total += st.st_size; continue
+                    fd = os.open(p, os.O_RDONLY | os.O_NOATIME) if os.getuid() == st.st_uid else os.open(p, os.O_RDONLY)
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    finally:
+                        os.close(fd)
+                    n += 1; total += st.st_size
+                except OSError:
+                    continue
+    if not dry and dirs == DEFAULT_DIRS:
+        os.makedirs(STATE, exist_ok=True)
+        tmp = LIST + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("\n".join(found) + "\n")
+        os.replace(tmp, LIST)
+    after = memfree()
+    print(f"evict-file-cache: {n} files ({total / 2**30:.0f} GiB on disk) {'listed' if dry else 'advised'} in "
+          f"{time.time() - t0:.1f}s; MemFree {before / 2**30:.1f} -> {after / 2**30:.1f} GiB")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,19 @@
+# User unit. Assumes the repo is at ~/keep-spark-busy; edit the paths if it lives elsewhere.
+# Install: cp systemd/*.service systemd/*.timer ~/.config/systemd/user/ && systemctl --user daemon-reload
+[Unit]
+Description=gpu-feeder: keep the GPU busy with evictable filler jobs; vLLM night mode
+After=priority-proxy.service
+
+[Service]
+ExecStart=/usr/bin/python3 %h/keep-spark-busy/bin/gpu-feeder run
+Restart=always
+RestartSec=10
+TimeoutStopSec=120
+KillMode=mixed
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Environment=KSB_STATE_DIR=%h/.local/state/keep-spark-busy
+# Environment=KSB_FEEDER_DIR=%h/.local/share/keep-spark-busy/feeder
+
+[Install]
+WantedBy=default.target

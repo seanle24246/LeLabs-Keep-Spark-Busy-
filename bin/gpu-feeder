@@ -1,0 +1,1166 @@
+#!/usr/bin/env python3
+"""gpu-feeder -- keep the GPU busy with low-priority "filler" work whenever nothing real is using it.
+
+Design and rules: docs/DESIGN.md. Summary:
+  * One filler job at a time, launched through `gpu-job --filler` (memory gate + watchdog + evictable).
+  * Real demand (any vLLM request, a GPU-job lane hold, a foreign GPU process, any non-filler gpu-job, GPU >= 85 C)
+    FREEZES the filler (SIGSTOP on its process group) within ~1 s; 20 s of quiet THAWS it.
+  * A non-filler gpu-job that needs memory EVICTS the filler (gpu-job does it); the filler checkpoints and is requeued.
+  * Jobs come from families/<name>/generate, which refill the queue whenever a family runs low.
+  * Night mode: inside the night window, after `idle_min` minutes with no LLM traffic and no lanes, vLLM is stopped so
+    jobs get its memory. A request arriving at the proxy, `wake`, or the window's end wakes it (evict filler, memory
+    gate, start, warm). After a wake it stays up until idle_min minutes pass with no traffic.
+  * Every 10 s a sample goes to <logs>/feeder-YYYYMMDD.csv: utilization, state, idle reason.
+
+  gpu-feeder run                      the daemon (systemd user unit gpu-feeder.service)
+  gpu-feeder status [--short]         what is running, queue depth, today's fed %
+  gpu-feeder report [YYYYMMDD]        utilization by state, idle reasons, jobs finished
+  gpu-feeder pause [30m|2h|1d] | resume
+  gpu-feeder wake | sleep             vLLM on now / off now (sleep refuses if lanes are running)
+  gpu-feeder list                     queued / running / done / failed jobs
+  gpu-feeder weights fam=N ...        family weights (0 = off)
+  gpu-feeder conform <spec.json>      run a job through the freeze/thaw/SIGTERM/resume contract test
+  gpu-feeder submit --id ID --need 75G [--vllm off] [--batch NAME] -- cmd ...   queue one job (family "batch")
+  gpu-feeder wait --batch NAME [--timeout 24h]    block until a submitted batch is finished
+
+BATCH SWAPPING (2026-11-27): a job with "vllm": "off" needs vLLM asleep (too big to share memory). They are held
+until big_batch_min are queued or the oldest waited big_max_wait_min, then -- once the LLM has been quiet for
+big_quiet_min -- vLLM is stopped and they run back to back (big phase). A background LLM request during a big phase
+waits for the current big job to end; a foreground request evicts it at once. Pipelines: write all prompts (LLM),
+submit the renders with --vllm off --batch X, `gpu-feeder wait --batch X`, then QA with the LLM (it wakes on demand).
+
+Job spec (queue/<id>.json): {"id", "family", "need_gib", "cmd": [...], "cwd", "disk_gib", "private": bool}
+Job exit codes: 0 finished, 3 checkpointed (requeue), anything else failed (3 attempts, then failed/).
+
+CONFIG: $KSB_FEEDER_DIR/config.json (see config.example.json), environment:
+  KSB_FEEDER_DIR   queue/ running/ done/ failed/ families/ state/ logs/ out/ (default ~/.local/share/keep-spark-busy/feeder)
+  KSB_STATE_DIR    gpu-job's ledger + samples dir logs/ (default ~/.local/state/keep-spark-busy)
+  KSB_GPU_JOB      path to gpu-job (default: next to this script)
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+FEED = Path(os.environ.get("KSB_FEEDER_DIR", Path.home() / ".local/share/keep-spark-busy/feeder")).expanduser()
+KSB_STATE = Path(os.environ.get("KSB_STATE_DIR", Path.home() / ".local/state/keep-spark-busy")).expanduser()
+Q, RUN, DONE, FAIL = (FEED / d for d in ("queue", "running", "done", "failed"))
+FAM, STATE, LOGS, OUT = FEED / "families", FEED / "state", FEED / "logs", FEED / "out"
+CONFIG = FEED / "config.json"
+SAMPLES = KSB_STATE / "logs"
+GPU_JOB = Path(os.environ.get("KSB_GPU_JOB", BIN / "gpu-job")).expanduser()
+EVICT_CACHE = BIN / "evict-file-cache"
+LEDGER = KSB_STATE / "gpu-job.ledger.json"
+QUEUED_DIR = KSB_STATE / "gpu-job.queued"
+WAKE_REQ, SLEEP_REQ = STATE / "wake-request", STATE / "sleep-request"
+GiB = 1024 ** 3
+
+DEFAULTS = {
+    "weights": {"toy-sim": 1, "batch": 10},
+    "idle_start_s": 180,          # quiet this long before starting a filler
+    "thaw_after_s": 20,           # quiet this long before thawing a frozen filler
+    "chunk_min": 60,              # rotate to another family after this much running time (if others are waiting)
+    "margin_gib": 12,
+    "evict_below_gib": 14,
+    "hot_c": 85,
+    "disk_reserve_gb": 150,       # don't start disk-writing jobs below this much free disk
+    "disk_stop_gb": 100,          # evict the filler below this
+    "out_quota_gb": 40,
+    "heartbeat_min": 15,
+    "job_grace_s": 300,           # a gpu-job counts as demand for this long after start even before it touches the GPU
+    "corun_below_pct": 35,        # soft demand only + GPU this idle (avg over corun_window_s) -> run the filler alongside
+    "corun_window_s": 120,
+    "corun_min": 20,              # co-run this long, then freeze briefly to re-measure the real job's own load
+    "backlog_alert_h": 12,        # operator note when queued filler work drops below this many hours
+    # batch swapping (2026-11-27): jobs with "vllm": "off" need vLLM asleep; run them back to back
+    "big_batch_min": 3,           # start a big phase once this many are queued...
+    "big_max_wait_min": 90,       # ...or the oldest has waited this long
+    "big_quiet_min": 5,           # and the LLM has had no traffic/lanes for this long
+    "big_max_h": 4,               # longest big phase before vLLM comes back regardless
+    "big_cooldown_min": 30,       # vLLM stays up at least this long between big phases
+    "big_linger_s": 180,          # big phase stays open this long after its queue empties (next pipeline round)
+    "night": {"enabled": True, "start": "00:00", "end": "08:00", "idle_min": 30},
+    # vLLM control. Night mode and big phases call start/stop in vllm_dir; set night.enabled false and batch weight 0
+    # if you do not want the feeder to ever stop your server.
+    "vllm_url": "http://127.0.0.1:8888",
+    "proxy_url": "http://127.0.0.1:8889",
+    "vllm_dir": "",                       # directory holding the start/stop scripts
+    "vllm_start_cmd": ["./start.sh"],     # must refuse (non-zero) if memory is short; gets vllm_env in its environment
+    "vllm_stop_cmd": ["./stop.sh"],
+    "vllm_model": "",                     # warm-up request model name; "" = first id from /v1/models
+    "vllm_base_gib": 31,                  # vLLM memory = base + KV cache (measured 2026-11-23: 35.3 GiB GPU at 8 GiB KV
+                                          # for a 27B NVFP4 model, plus ~3 GiB CPU-side)
+    "vllm_env": {},                       # e.g. {"KV_CACHE_MEMORY_BYTES": "8589934592"}
+    # memory trim before a vLLM wake, in order: freeze/evict filler, drop file cache, then idle containers whose name
+    # starts with one of these prefixes (CPU < 5%). Empty = never stop containers.
+    "trim_container_prefixes": [],
+    "foreground_wake_evicts_jobs": True,  # a foreground request may SIGTERM running gpu-jobs (biggest first) so vLLM fits
+    "notes_file": "",                     # operator notes (failures, low backlog); "" = <feeder>/state/notes.md
+}
+
+
+# ---------------------------------------------------------------- small helpers
+def cfg() -> dict:
+    c = json.loads(json.dumps(DEFAULTS))
+    try:
+        user = json.loads(CONFIG.read_text())
+        for k, v in user.items():
+            if isinstance(v, dict) and isinstance(c.get(k), dict):
+                c[k].update(v)
+            else:
+                c[k] = v
+    except (OSError, ValueError):
+        pass
+    return c
+
+
+def now() -> float:
+    return time.time()
+
+
+def log(msg: str) -> None:
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}"
+    print(line, flush=True)
+    with open(STATE / "feeder.log", "a") as f:
+        f.write(line + "\n")
+
+
+def note(msg: str) -> None:
+    """Append a line to the operator notes file (read it in your own digest/alerting)."""
+    try:
+        with open(os.path.expanduser(cfg().get("notes_file") or str(STATE / "notes.md")), "a") as f:
+            f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} gpu-feeder: {msg}\n")
+    except OSError:
+        pass
+
+
+def meminfo(key: str) -> int:
+    for line in open("/proc/meminfo"):
+        if line.startswith(key + ":"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+def http_json(url: str, timeout: float = 1.5) -> dict | None:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.load(r)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def vllm_metrics() -> dict | None:
+    try:
+        with urllib.request.urlopen(cfg()["vllm_url"].rstrip("/") + "/metrics", timeout=1.5) as r:
+            txt = r.read().decode()
+    except Exception:  # noqa: BLE001
+        return None
+    out = {"running": 0.0, "waiting": 0.0}
+    for line in txt.splitlines():
+        m = re.match(r"^vllm:num_requests_(running|waiting)\{[^}]*\}\s+([0-9.e+-]+)", line)
+        if m:
+            out[m.group(1)] += float(m.group(2))
+    return out
+
+
+def ledger() -> list[dict]:
+    try:
+        rows = json.loads(LEDGER.read_text())
+    except (OSError, ValueError):
+        return []
+    live = []
+    for r in rows:
+        try:
+            os.kill(int(r["pid"]), 0)
+            live.append(r)
+        except (ProcessLookupError, KeyError, ValueError):
+            pass
+        except PermissionError:
+            live.append(r)
+    return live
+
+
+def queued_markers() -> int:
+    n = 0
+    try:
+        for f in QUEUED_DIR.iterdir():
+            if f.name.isdigit():
+                try:
+                    os.kill(int(f.name), 0)
+                    n += 1
+                except ProcessLookupError:
+                    pass
+    except OSError:
+        pass
+    return n
+
+
+def descendants(pid: int) -> set[int]:
+    kids: dict[int, list[int]] = {}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                pp = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                kids.setdefault(pp, []).append(int(d.name))
+            except (OSError, IndexError, ValueError):
+                pass
+    out, todo = set(), [pid]
+    while todo:
+        p = todo.pop()
+        for c in kids.get(p, []):
+            if c not in out:
+                out.add(c)
+                todo.append(c)
+    return out
+
+
+def gpu_query() -> tuple[float, float, list[tuple[int, int]]]:
+    util = temp = 0.0
+    apps: list[tuple[int, int]] = []
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=5)
+        u, t = r.stdout.strip().splitlines()[0].split(",")
+        util, temp = float(u), float(t)
+        r = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=5)
+        for line in r.stdout.strip().splitlines():
+            p, m = line.split(",")
+            apps.append((int(p), int(float(m))))
+    except Exception:  # noqa: BLE001
+        pass
+    return util, temp, apps
+
+
+def is_vllm(pid: int) -> bool:
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        comm = Path(f"/proc/{pid}/comm").read_text()
+    except OSError:
+        return False
+    return "VLLM" in comm or "vllm" in cmd
+
+
+def in_window(start: str, end: str) -> bool:
+    h, m = map(int, start.split(":")); s = h * 60 + m
+    h, m = map(int, end.split(":")); e = h * 60 + m
+    t = datetime.now().hour * 60 + datetime.now().minute
+    return s <= t < e if s < e else (t >= s or t < e)
+
+
+def disk_free_gb() -> float:
+    return shutil.disk_usage(str(FEED)).free / 1e9
+
+
+def du_gb(p: Path) -> float:
+    tot = 0
+    for root, _d, files in os.walk(p):
+        for f in files:
+            try:
+                tot += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return tot / 1e9
+
+
+def read_spec(p: Path) -> dict | None:
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(p: Path, d) -> None:
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(d, indent=1))
+    tmp.replace(p)
+
+
+def parse_dur(s: str) -> float:
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", s.strip())
+    if not m:
+        raise SystemExit(f"bad duration {s!r} (use 30m, 2h, 1d)")
+    return float(m.group(1)) * {"": 60, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+# ---------------------------------------------------------------- vLLM on/off
+def vllm_up() -> bool:
+    return http_json(cfg()["vllm_url"].rstrip("/") + "/v1/models", 2) is not None
+
+
+def vllm_need_gib(c: dict) -> float:
+    kv = c["vllm_env"].get("KV_CACHE_MEMORY_BYTES") or "17179869184"
+    return float(c.get("vllm_base_gib", 31)) + int(kv) / GiB
+
+
+def lanes_busy() -> bool:
+    h = http_json(cfg()["proxy_url"].rstrip("/") + "/healthz") or {}
+    return bool(h.get("active") or h.get("background_waiters") or h.get("foreground_waiters"))
+
+
+def vllm_stop(reason: str) -> bool:
+    m = vllm_metrics()
+    if m and (m["running"] or m["waiting"]):
+        log(f"VLLM-STOP skipped ({reason}): {m['running']:.0f} running / {m['waiting']:.0f} waiting")
+        return False
+    if lanes_busy():
+        log(f"VLLM-STOP skipped ({reason}): proxy has active or waiting requests")
+        return False
+    c = cfg()
+    if not c.get("vllm_dir"):
+        log(f"VLLM-STOP skipped ({reason}): vllm_dir is not configured")
+        return False
+    r = subprocess.run(c["vllm_stop_cmd"], cwd=os.path.expanduser(c["vllm_dir"]), capture_output=True, text=True,
+                       timeout=180)
+    log(f"VLLM-STOP ({reason}) rc={r.returncode}; MemAvailable now {meminfo('MemAvailable') / GiB:.1f}G")
+    return r.returncode == 0
+
+
+def trim_for(need_b: int, feeder: "Feeder | None", chat: bool = False) -> None:
+    """Free memory for vLLM, in a fixed order, re-measuring after each step. `chat` = a foreground request is waiting."""
+    c = cfg()
+    def short() -> bool:
+        return meminfo("MemAvailable") < need_b
+    # Freeze the filler for the start; evict it only if memory is short. (Tested 2026-11-23: evicting instead of
+    # freezing did not speed the start -- vLLM's own model load takes ~145-160 s on that build either way.)
+    if feeder and feeder.job:
+        feeder.freeze(True, "vLLM starting")
+    if feeder and feeder.job and short():
+        feeder.stop_job("evicted for vLLM wake", requeue=True, wait=True)
+    if short():
+        subprocess.run([str(EVICT_CACHE)], capture_output=True, timeout=240)
+    prefixes = tuple(c.get("trim_container_prefixes") or ())
+    if short() and prefixes:
+        # idle containers the operator listed as safe to stop (CPU < 5%)
+        try:
+            r = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.CPUPerc}}"],
+                               capture_output=True, text=True, timeout=60)
+            idle = [l.split()[0] for l in r.stdout.splitlines()
+                    if l.startswith(prefixes) and float(l.split()[1].rstrip("%")) < 5.0]
+            if idle:
+                subprocess.run(["docker", "stop", *idle], capture_output=True, timeout=120)
+                log(f"TRIM stopped idle containers for vLLM: {idle}")
+                note(f"stopped idle containers {idle} (CPU < 5%) to make room for vLLM to wake")
+        except Exception as e:  # noqa: BLE001
+            log(f"TRIM containers failed: {e}")
+    if short() and chat and c.get("foreground_wake_evicts_jobs", True):
+        # A foreground wake evicts real gpu-jobs, biggest first, until vLLM fits (2026-11-27: an interactive request
+        # outranks a render). SIGTERM goes to the job itself so it can checkpoint.
+        for r in sorted((r for r in ledger() if not r.get("filler")), key=lambda r: -int(r.get("need", 0))):
+            if not short():
+                break
+            pid, child = int(r["pid"]), r.get("child")
+            log(f"EVICT-FOR-FOREGROUND {r.get('label')} (need {int(r.get('need', 0)) / GiB:.0f}G): a foreground request needs vLLM")
+            try:
+                os.killpg(int(child) if child else pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            t_end = now() + 120
+            while now() < t_end:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(2)
+            else:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                time.sleep(10)
+            note(f"stopped GPU job {r.get('label')} so vLLM could wake for a foreground request")
+
+
+def vllm_start(reason: str, feeder: "Feeder | None" = None, chat: bool = False) -> bool:
+    if vllm_up():
+        return True
+    c = cfg()
+    need = int((vllm_need_gib(c) + 8) * GiB)
+    trim_for(need, feeder, chat)
+    if not c.get("vllm_dir"):
+        log(f"VLLM-START skipped ({reason}): vllm_dir is not configured")
+        return False
+    env = {**os.environ, **c["vllm_env"]}
+    t0 = now()
+    r = subprocess.run(c["vllm_start_cmd"], cwd=os.path.expanduser(c["vllm_dir"]), env=env, capture_output=True,
+                       text=True, timeout=900)
+    if feeder:   # a fresh wake means someone wants the LLM: count it as activity and hold off big phases
+        feeder.last_activity = now()
+        feeder.big_cooldown_until = max(feeder.big_cooldown_until, now() + c["big_cooldown_min"] * 60)
+    if r.returncode != 0 or not vllm_up():
+        tail = (r.stdout + r.stderr).strip().splitlines()[-2:]
+        log(f"VLLM-START FAILED ({reason}) rc={r.returncode}: {' | '.join(tail)}")
+        note(f"vLLM did not start ({reason}): {' | '.join(tail)[:200]}")
+        return False
+    try:  # warm the prefix cache
+        base = c["vllm_url"].rstrip("/")
+        model = c.get("vllm_model") or ((http_json(base + "/v1/models", 5) or {}).get("data") or [{}])[0].get("id", "")
+        req = urllib.request.Request(base + "/v1/chat/completions", method="POST",
+                                     data=json.dumps({"model": model, "max_tokens": 4,
+                                                      "messages": [{"role": "user", "content": "Say OK."}],
+                                                      "chat_template_kwargs": {"enable_thinking": False}}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=300).read()
+    except Exception:  # noqa: BLE001
+        pass
+    log(f"VLLM-START ({reason}) up and warm after {now() - t0:.0f}s")
+    return True
+
+
+# ---------------------------------------------------------------- the daemon
+class Feeder:
+    def __init__(self) -> None:
+        for d in (Q, RUN, DONE, FAIL, FAM, STATE, LOGS, OUT, SAMPLES):
+            d.mkdir(parents=True, exist_ok=True)
+        self.job: dict | None = None          # {"spec", "proc", "log", "frozen", "run_s", "seg_t0", "started"}
+        self.last_demand = 0.0
+        self.last_activity = now()            # last time vLLM had traffic (night idle timer)
+        self.gpu = (0.0, 0.0, [])
+        self.gpu_t = 0.0
+        self.util_hist: list[tuple[float, float]] = []
+        self.disk_t, self.disk_gb, self.out_gb = 0.0, 999.0, 0.0
+        self.gen_t: dict[str, float] = {}
+        self.sample_t = 0.0
+        self.state, self.reason = "idle", "starting"
+        self.night_stopped = (STATE / "night-stopped").exists()
+        self.runtime = self._load(STATE / "runtime.json", {})
+        self.stop = False
+        self.stopped_today_note = ""
+        self.corun_until, self.corun = 0.0, False
+        self.idle_jobs: list[str] = []
+        self.backlog_t, self.backlog_h = 0.0, -1.0
+        self.big = (STATE / "big-phase").exists()
+        self.big_t0 = now() if self.big else 0.0
+        self.big_cooldown_until, self.wake_deferred = 0.0, False
+        self.want_vllm, self.want_t = False, 0.0
+
+    @staticmethod
+    def _load(p: Path, default):
+        try:
+            return json.loads(p.read_text())
+        except (OSError, ValueError):
+            return default
+
+    # ---- queue
+    def recover(self) -> None:
+        for p in RUN.glob("*.json"):
+            p.replace(Q / p.name)
+            log(f"RECOVER requeued {p.stem} (feeder restarted while it ran)")
+
+    def ids_known(self) -> set[str]:
+        return {p.stem for d in (Q, RUN, DONE, FAIL) for p in d.glob("*.json")}
+
+    def refill(self, c: dict) -> None:
+        known = None
+        for fam, w in c["weights"].items():
+            if w <= 0:
+                continue
+            gen = FAM / fam / "generate"
+            if not gen.exists():
+                continue
+            queued = sum(1 for p in Q.glob("*.json") if (read_spec(p) or {}).get("family") == fam)
+            if queued >= 3 or now() - self.gen_t.get(fam, 0) < 600:
+                continue
+            self.gen_t[fam] = now()
+            known = known if known is not None else self.ids_known()
+            try:
+                r = subprocess.run([str(gen)], capture_output=True, text=True, timeout=120,
+                                   env={**os.environ, "FEEDER_KNOWN": str(STATE / "known.txt")}, cwd=gen.parent)
+                (STATE / "known.txt").write_text("\n".join(sorted(known)))
+            except Exception as e:  # noqa: BLE001
+                log(f"GEN {fam} failed: {e}")
+                continue
+            added = 0
+            for line in r.stdout.splitlines():
+                try:
+                    spec = json.loads(line)
+                except ValueError:
+                    continue
+                if spec.get("id") and spec["id"] not in known:
+                    spec.setdefault("family", fam)
+                    spec.setdefault("attempts", 0)
+                    spec.setdefault("created", now())
+                    write_json(Q / f"{spec['id']}.json", spec)
+                    known.add(spec["id"])
+                    added += 1
+            if added:
+                log(f"GEN {fam}: +{added} job(s)")
+            if r.returncode != 0:
+                log(f"GEN {fam} rc={r.returncode}: {r.stderr.strip()[-200:]}")
+
+    def pick(self, c: dict, room_b: int) -> dict | None:
+        cands = []
+        up_cache: list[bool] = []
+        def m_vllm_up() -> bool:
+            if not up_cache:
+                up_cache.append(vllm_up())
+            return up_cache[0]
+        for p in Q.glob("*.json"):
+            s = read_spec(p)
+            if not s or c["weights"].get(s.get("family"), 0) <= 0:
+                continue
+            if s.get("not_before", 0) > now():
+                continue
+            if s.get("disk_gib", 0) and self.disk_gb < c["disk_reserve_gb"]:
+                continue
+            if s["need_gib"] * GiB + c["margin_gib"] * GiB > room_b:
+                continue
+            if s.get("vllm") == "off" and m_vllm_up():
+                continue
+            # Finish what you started (2026-12-01): a parked half-done job holds its checkpoint on disk,
+            # and fair-share rotation kept parking several at once until out/ hit its quota and the GPU
+            # idled for ~3 h. So resume started jobs first, and once out/ is 75% full, start no fresh
+            # disk-writing job at all; started ones still run and free their space when they finish.
+            started = (s.get("run_s_total", 0) or 0) > 300   # 5 min: a few seconds before an eviction is not "started"
+            if s.get("disk_gib", 0) and not started and self.out_gb > 0.75 * c["out_quota_gb"]:
+                continue
+            fam = s["family"]
+            score = self.runtime.get(fam, 0) / c["weights"][fam]
+            big_first = 0
+            if self.big and s.get("vllm") == "off":
+                big_first = -1                             # big phase: big jobs first, oldest first
+                score = s.get("created", 0)
+            # explicit priority (set by hand or from the phone app): higher runs sooner,
+            # ahead of family fair-share. 0 = normal, the default.
+            prio = -float(s.get("priority", 0) or 0)
+            cands.append((prio, big_first, 0 if started else 1, score, -s["need_gib"], s.get("created", 0), s))
+        if not cands:
+            return None
+        cands.sort(key=lambda x: x[:6])
+        return cands[0][6]
+
+    def start(self, spec: dict) -> None:
+        src = Q / f"{spec['id']}.json"
+        dst = RUN / f"{spec['id']}.json"
+        src.replace(dst)
+        logf = LOGS / f"{spec['id']}.log"
+        fh = open(logf, "a")
+        fh.write(f"\n=== {time.strftime('%Y-%m-%dT%H:%M:%S')} start (attempt {spec.get('attempts', 0) + 1})\n")
+        fh.flush()
+        real = spec.get("vllm") == "off" or spec.get("family") == "batch"   # submitted work, not filler
+        cmd = [str(GPU_JOB), *([] if real else ["--filler"]), "--need", f"{spec['need_gib']}G", "--wait", "60",
+               "--label", f"feeder:{spec['id']}", "--", "nice", "-n", "19", "ionice", "-c3", *spec["cmd"]]
+        proc = subprocess.Popen(cmd, cwd=spec.get("cwd") or str(FEED), stdout=fh, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+        self.job = {"spec": spec, "proc": proc, "log": logf, "fh": fh, "frozen": False, "run_s": 0.0,
+                    "seg_t0": now(), "started": now(), "child": None}
+        log(f"START {spec['id']} ({spec['family']}, need {spec['need_gib']}G)")
+
+    def child_pgid(self) -> int | None:
+        if not self.job:
+            return None
+        if self.job["child"]:
+            return self.job["child"]
+        for r in ledger():
+            if int(r["pid"]) == self.job["proc"].pid and r.get("child"):
+                self.job["child"] = int(r["child"])
+        return self.job["child"]
+
+    def freeze(self, on: bool, why: str) -> None:
+        j = self.job
+        pg = self.child_pgid()
+        if not j or pg is None or j["frozen"] == on:
+            return
+        try:
+            os.killpg(pg, signal.SIGSTOP if on else signal.SIGCONT)
+        except ProcessLookupError:
+            return
+        if on:
+            j["run_s"] += now() - j["seg_t0"]
+        else:
+            j["seg_t0"] = now()
+        j["frozen"] = on
+        log(f"{'FREEZE' if on else 'THAW'} {j['spec']['id']} ({why})")
+
+    def stop_job(self, why: str, requeue: bool, wait: bool = False) -> None:
+        j = self.job
+        if not j:
+            return
+        j["requeue_on_exit"] = requeue
+        j["stop_reason"] = why
+        try:
+            os.kill(j["proc"].pid, signal.SIGTERM)    # gpu-job: SIGCONT + SIGTERM the job, grace, then SIGKILL
+        except ProcessLookupError:
+            pass
+        log(f"STOP {j['spec']['id']} ({why})")
+        if wait:
+            try:
+                j["proc"].wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                pass
+            self.reap()
+
+    def reap(self) -> None:
+        j = self.job
+        if not j or j["proc"].poll() is None:
+            return
+        rc = j["proc"].returncode
+        j["fh"].close()
+        if not j["frozen"]:
+            j["run_s"] += now() - j["seg_t0"]
+        spec = j["spec"]
+        fam = spec["family"]
+        self.runtime[fam] = self.runtime.get(fam, 0) + j["run_s"]
+        write_json(STATE / "runtime.json", self.runtime)
+        src = RUN / f"{spec['id']}.json"
+        spec["last_rc"], spec["last_end"] = rc, now()
+        spec["run_s_total"] = spec.get("run_s_total", 0) + j["run_s"]
+        if rc == 0:
+            spec["finished"] = now()
+            write_json(DONE / src.name, spec)
+            src.unlink(missing_ok=True)
+            log(f"DONE {spec['id']} in {j['run_s'] / 60:.1f} min running time")
+        elif j.get("requeue_on_exit") is not False and (rc in (3, 143, 137) or j.get("requeue_on_exit")):
+            write_json(Q / src.name, spec)
+            src.unlink(missing_ok=True)
+            log(f"REQUEUE {spec['id']} rc={rc} ({j.get('stop_reason', 'checkpointed')})")
+        elif rc == 75:
+            spec["not_before"] = now() + 300
+            write_json(Q / src.name, spec)
+            src.unlink(missing_ok=True)
+            log(f"REQUEUE {spec['id']} rc=75 (gpu-job refused: memory/priority); retry in 5 min")
+        else:
+            spec["attempts"] = spec.get("attempts", 0) + 1
+            spec["not_before"] = now() + 120
+            dest = FAIL if spec["attempts"] >= 3 else Q
+            write_json(dest / src.name, spec)
+            src.unlink(missing_ok=True)
+            log(f"{'FAILED' if dest == FAIL else 'RETRY'} {spec['id']} rc={rc} attempt {spec['attempts']}")
+            if dest == FAIL:
+                note(f"job {spec['id']} failed 3 times (rc={rc}); see {LOGS / (spec['id'] + '.log')}")
+        self.job = None
+
+    # ---- batch swapping
+    def big_ready(self) -> list[dict]:
+        out = []
+        for p in Q.glob("*.json"):
+            d = read_spec(p) or {}
+            if d.get("vllm") == "off" and d.get("not_before", 0) <= now():
+                out.append(d)
+        return out
+
+    def big_end(self, why: str, wake: bool = True) -> None:
+        j = self.job
+        if j and j["spec"].get("vllm") == "off" and wake:
+            return                                   # finish (or checkpoint) the current big job first
+        if wake:
+            if j:
+                self.stop_job("big batch over, vLLM coming back", requeue=True, wait=True)
+            if not vllm_start(f"big batch over ({why})", self):
+                self.want_vllm = True          # retried every 2 min once memory frees (see big_check)
+        self.big, self.wake_deferred = False, False
+        self.big_cooldown_until = now() + cfg()["big_cooldown_min"] * 60
+        (STATE / "big-phase").unlink(missing_ok=True)
+        log(f"BIG-PHASE end ({why}) after {(now() - self.big_t0) / 60:.0f} min")
+
+    def big_check(self, c: dict, m: dict) -> None:
+        if self.want_vllm and not self.big:
+            if m["vllm"]:
+                self.want_vllm = False
+            elif now() - self.want_t > 120 and m["avail"] >= (vllm_need_gib(c) + 8) * GiB:
+                self.want_t = now()
+                if vllm_start("retry after big batch", self):
+                    self.want_vllm = False
+        ready = self.big_ready()
+        j = self.job
+        running_big = bool(j and j["spec"].get("vllm") == "off")
+        if self.big:
+            if self.wake_deferred and not running_big:
+                self.big_end("LLM request waiting")
+                return
+            elif not running_big and not any((read_spec(p) or {}).get("vllm") == "off" for p in Q.glob("*.json")):
+                # linger briefly so a pipeline's next round (submitted right after `wait --batch` returns) joins this
+                # phase instead of paying a vLLM wake + cooldown + re-sleep (2026-11-28)
+                self.big_empty_t = getattr(self, "big_empty_t", 0) or now()
+                if now() - self.big_empty_t >= c["big_linger_s"]:
+                    self.big_empty_t = 0
+                    self.big_end("batch done")
+                return
+            else:
+                self.big_empty_t = 0
+            if now() - self.big_t0 > c["big_max_h"] * 3600:
+                if running_big:
+                    self.stop_job(f"big phase over {c['big_max_h']} h", requeue=True, wait=True)
+                self.big_end(f"{c['big_max_h']} h limit")
+            return
+        # urgent = operator-initiated (someone is waiting on it): skip the batch-size wait and the cooldown,
+        # still wait for the LLM to be quiet (2026-11-28)
+        urgent = any(d.get("urgent") for d in ready)
+        if (not ready or not m["vllm"] or (now() < self.big_cooldown_until and not urgent)
+                or c["weights"].get("batch", 0) <= 0):
+            return
+        oldest = min(d.get("created", now()) for d in ready)
+        due = (urgent or len(ready) >= c["big_batch_min"] or now() - oldest >= c["big_max_wait_min"] * 60
+               or in_window(c["night"]["start"], c["night"]["end"]))
+        quiet = now() - self.last_activity >= c["big_quiet_min"] * 60 and not lanes_busy()
+        if not due or not quiet or "gpu-job" in m["demand"] or (STATE / "pause.json").exists():
+            return
+        if j:
+            self.stop_job("big batch starting", requeue=True, wait=True)
+        if vllm_stop(f"big batch: {len(ready)} job(s)"):
+            self.big, self.big_t0 = True, now()
+            (STATE / "big-phase").write_text(str(now()))
+            log(f"BIG-PHASE start: {len(ready)} job(s) need vLLM off")
+
+    # ---- backlog depth
+    def backlog_check(self, c: dict) -> None:
+        if now() - self.backlog_t < 900:
+            return
+        self.backlog_t = now()
+        avg: dict[str, list[float]] = {}
+        for p in DONE.glob("*.json"):
+            d = read_spec(p) or {}
+            if d.get("run_s_total"):
+                avg.setdefault(d.get("family", "?"), []).append(d["run_s_total"])
+        fam_avg = {f: sum(v) / len(v) for f, v in avg.items()}
+        secs = 0.0
+        for p in list(Q.glob("*.json")) + list(RUN.glob("*.json")):
+            d = read_spec(p) or {}
+            if c["weights"].get(d.get("family"), 0) <= 0:
+                continue
+            secs += d.get("est_min", 0) * 60 or max(0.0, fam_avg.get(d.get("family"), 3600) - d.get("run_s_total", 0))
+        self.backlog_h = secs / 3600
+        flag = STATE / "backlog-alert"
+        if self.backlog_h < c["backlog_alert_h"]:
+            last = float(flag.read_text()) if flag.exists() else 0
+            if now() - last > 6 * 3600:
+                flag.write_text(str(now()))
+                note(f"filler backlog low: ~{self.backlog_h:.1f} h queued (< {c['backlog_alert_h']} h). Add work or a generator.")
+                log(f"BACKLOG low ~{self.backlog_h:.1f} h")
+
+    # ---- measurement
+    def measure(self, c: dict) -> dict:
+        t = now()
+        if t - self.gpu_t >= 2:
+            self.gpu, self.gpu_t = gpu_query(), t
+            self.util_hist = [(a, b) for a, b in self.util_hist if t - a < 600] + [(t, self.gpu[0])]
+        if t - self.disk_t >= 600:
+            self.disk_t, self.disk_gb, self.out_gb = t, disk_free_gb(), du_gb(OUT)
+        util, temp, apps = self.gpu
+        mine = set()
+        if self.job:
+            mine = {self.job["proc"].pid} | descendants(self.job["proc"].pid)
+        foreign = [(p, m) for p, m in apps if m >= 1024 and p not in mine and not is_vllm(p)]
+        rows = ledger()
+        nonfill = [r for r in rows if not r.get("filler") and not (self.job and int(r["pid"]) == self.job["proc"].pid)]
+        # a registered gpu-job only counts as demand while it actually holds GPU memory (or is still starting up):
+        # a placeholder/sleeping job froze the filler for 45% of 2026-11-24 at 0% GPU
+        gpu_pids = {p for p, mb in apps if mb >= 1024}
+        def _active(r: dict) -> bool:
+            if t - float(r.get("start", t)) < c["job_grace_s"]:
+                return True
+            return bool(({int(r["pid"])} | descendants(int(r["pid"]))) & gpu_pids)
+        busy_jobs = [r for r in nonfill if _active(r)]
+        self.idle_jobs = [r.get("label", "?") for r in nonfill if r not in busy_jobs]
+        otherfill = [r for r in rows if r.get("filler") and (not self.job or int(r["pid"]) != self.job["proc"].pid)]
+        vm = vllm_metrics()
+        h = http_json(c["proxy_url"].rstrip("/") + "/healthz") or {}
+        demand = []
+        if vm and (vm["running"] or vm["waiting"]):
+            demand.append("llm")
+        if h.get("held"):
+            demand.append("gpu-hold")
+        if foreign:
+            demand.append("gpu-process")
+        if busy_jobs or queued_markers():
+            demand.append("gpu-job")
+        if temp >= c["hot_c"]:
+            demand.append("hot")
+        if vm and (vm["running"] or vm["waiting"]) or h.get("active") or h.get("background_waiters"):
+            self.last_activity = t
+        return {"t": t, "util": util, "temp": temp, "demand": demand, "vllm": vm is not None,
+                "otherfill": otherfill, "avail": meminfo("MemAvailable"),
+                "reserved": sum(int(r["need"]) for r in nonfill)}
+
+    # ---- night mode
+    def night(self, c: dict, m: dict) -> None:
+        n = c["night"]
+        if SLEEP_REQ.exists():
+            SLEEP_REQ.unlink(missing_ok=True)
+            if m["vllm"] and vllm_stop("/sleep"):
+                self.night_stopped = True
+                (STATE / "night-stopped").write_text(str(now()))
+            (STATE / "sleep-hold").write_text(str(now()))   # stay asleep past the window until a request/wake clears it
+        if WAKE_REQ.exists():
+            fg = Path(str(WAKE_REQ) + ".fg")
+            chat = fg.exists()
+            WAKE_REQ.unlink(missing_ok=True)
+            fg.unlink(missing_ok=True)
+            if self.big and not chat:
+                if not self.wake_deferred:
+                    log("WAKE deferred: big batch running; vLLM comes back when the current big job ends")
+                self.wake_deferred = True
+                return
+            self.last_activity = now()
+            if not m["vllm"]:
+                self.freeze(True, "waking vLLM")       # vLLM's load and CUDA-graph capture crawl if a filler competes
+                vllm_start("wake request" + (" (foreground)" if chat else ""), self, chat)
+                if self.big:
+                    self.big_end("foreground request", wake=False)
+                self.last_demand = now()                 # thaw only after the usual quiet period
+            self.night_stopped = False
+            (STATE / "night-stopped").unlink(missing_ok=True)
+            (STATE / "sleep-hold").unlink(missing_ok=True)
+            return
+        if not n.get("enabled"):
+            return
+        inside = in_window(n["start"], n["end"])
+        if inside and m["vllm"] and not m["demand"] and now() - self.last_activity > n["idle_min"] * 60:
+            if vllm_stop("night idle"):
+                self.night_stopped = True
+                (STATE / "night-stopped").write_text(str(now()))
+        if not inside and self.night_stopped and not m["vllm"] and not (STATE / "sleep-hold").exists():
+            log("MORNING: night window over, waking vLLM")
+            if self.job:
+                self.stop_job("morning: vLLM needs the memory", requeue=True, wait=True)
+            if vllm_start("morning", self):
+                self.night_stopped = False
+                (STATE / "night-stopped").unlink(missing_ok=True)
+
+    # ---- one tick
+    def tick(self) -> None:
+        c = cfg()
+        m = self.measure(c)
+        self.reap()
+        self.night(c, m)
+        self.big_check(c, m)
+        paused = self._load(STATE / "pause.json", {}).get("until", 0) > now()
+        soft = set(m["demand"]) <= {"gpu-job", "gpu-process"}
+        if m["demand"] and soft and now() >= self.corun_until:
+            win = [u for a, u in self.util_hist if now() - a < c["corun_window_s"]]
+            filler_off = not self.job or self.job["frozen"]
+            if filler_off and len(win) >= c["corun_window_s"] / 3 and sum(win) / len(win) < c["corun_below_pct"]:
+                self.corun_until = now() + c["corun_min"] * 60
+                log(f"CORUN real work only uses {sum(win) / len(win):.0f}% GPU ({'+'.join(m['demand'])}); filler runs alongside "
+                    f"for {c['corun_min']} min")
+        self.corun = bool(m["demand"]) and soft and now() < self.corun_until
+        if self.corun:
+            m = {**m, "demand": []}           # the filler may run; samples still say why
+        if m["demand"]:
+            self.last_demand = now()
+        quiet = now() - self.last_demand
+        self.backlog_check(c)
+        j = self.job
+        if j:
+            # eviction conditions the feeder itself enforces (gpu-job evicts for memory requests)
+            if paused:
+                self.stop_job("paused", requeue=True)
+            elif self.disk_gb < c["disk_stop_gb"]:
+                self.stop_job(f"disk free {self.disk_gb:.0f} GB < {c['disk_stop_gb']}", requeue=True)
+                note(f"filler stopped: disk free {self.disk_gb:.0f} GB")
+            elif m["avail"] < c["evict_below_gib"] * GiB:
+                self.stop_job(f"MemAvailable {m['avail'] / GiB:.1f}G < {c['evict_below_gib']}G", requeue=True)
+            elif self.big and j["spec"].get("vllm") != "off" and self.big_ready():
+                self.stop_job("big job ready in big phase", requeue=True)   # filler ran during linger; yield
+            elif m["demand"]:
+                self.freeze(True, "+".join(m["demand"]))
+            elif j["frozen"] and quiet >= c["thaw_after_s"]:
+                self.freeze(False, f"quiet {quiet:.0f}s")
+            elif not j["frozen"]:
+                running = j["run_s"] + (now() - j["seg_t0"])
+                others = any((read_spec(p) or {}).get("family") != j["spec"]["family"] for p in Q.glob("*.json"))
+                if running > c["chunk_min"] * 60 and others and not j.get("stop_reason") and not (self.big and j["spec"].get("vllm") == "off"):
+                    self.stop_job("chunk rotation", requeue=True)
+                elif now() - j["log"].stat().st_mtime > c["heartbeat_min"] * 60 and not j.get("stop_reason"):
+                    self.stop_job(f"no output for {c['heartbeat_min']} min", requeue=False)
+            self.state = "frozen" if j["frozen"] else "filler"
+            self.reason = "+".join(m["demand"]) if j["frozen"] else j["spec"]["id"] + (" (co-run)" if self.corun else "")
+        else:
+            self.refill(c)
+            room = m["avail"] - m["reserved"]
+            unknown_load = sum(u for _, u in self.util_hist[-10:]) / max(1, len(self.util_hist[-10:])) > 20
+            if m["demand"]:
+                self.state, self.reason = "real", "+".join(m["demand"])
+            elif paused:
+                self.state, self.reason = "idle", "paused"
+            elif m["otherfill"]:
+                self.state, self.reason = "idle", "another filler running"
+            elif quiet < c["idle_start_s"]:
+                self.state, self.reason = "idle", f"settling ({quiet:.0f}/{c['idle_start_s']}s quiet)"
+            elif unknown_load:
+                self.state, self.reason = "real", "unattributed GPU load"
+            elif self.out_gb > c["out_quota_gb"]:
+                self.state, self.reason = "idle", f"out/ over quota ({self.out_gb:.0f} GB)"
+            else:
+                spec = self.pick(c, room)
+                if spec:
+                    self.start(spec)
+                    self.state, self.reason = "filler", spec["id"]
+                else:
+                    self.state = "idle"
+                    self.reason = "queue empty" if not any(Q.glob("*.json")) else f"nothing fits ({room / GiB:.0f}G room)"
+        self.sample(m)
+        self.status(c, m, paused)
+
+    def sample(self, m: dict) -> None:
+        if now() - self.sample_t < 10:
+            return
+        self.sample_t = now()
+        f = SAMPLES / f"feeder-{time.strftime('%Y%m%d')}.csv"
+        new = not f.exists()
+        with open(f, "a", newline="") as fh:
+            w = csv.writer(fh)
+            if new:
+                w.writerow(["ts", "util", "temp", "state", "reason", "job", "family", "vllm", "mem_avail_gib"])
+            j = self.job["spec"] if self.job else {}
+            w.writerow([time.strftime("%Y-%m-%dT%H:%M:%S"), f"{m['util']:.0f}", f"{m['temp']:.0f}", self.state,
+                        self.reason if not j.get("private") else ("private job" if self.state != "frozen" else self.reason),
+                        j.get("id", ""), j.get("family", ""), "up" if m["vllm"] else "off", f"{m['avail'] / GiB:.1f}"])
+
+    def status(self, c: dict, m: dict, paused: bool) -> None:
+        j = self.job
+        write_json(STATE / "status.json", {
+            "t": now(), "state": self.state, "reason": self.reason, "util": m["util"], "temp": m["temp"],
+            "vllm": "up" if m["vllm"] else "off", "night_stopped": self.night_stopped, "paused": paused,
+            "mem_avail_gib": round(m["avail"] / GiB, 1),
+            "job": None if not j else {"id": j["spec"]["id"], "family": j["spec"]["family"], "frozen": j["frozen"],
+                                       "running_min": round((j["run_s"] + (0 if j["frozen"] else now() - j["seg_t0"])) / 60, 1)},
+            "queued": len(list(Q.glob("*.json"))), "done": len(list(DONE.glob("*.json"))),
+            "failed": len(list(FAIL.glob("*.json"))), "disk_free_gb": round(self.disk_gb),
+            "backlog_h": round(self.backlog_h, 1), "corun": self.corun, "idle_gpu_jobs": self.idle_jobs,
+            "big_phase": self.big, "big_ready": len(self.big_ready())})
+
+    def run(self) -> None:
+        self.recover()
+        def _term(*_):
+            self.stop = True
+        signal.signal(signal.SIGTERM, _term)
+        signal.signal(signal.SIGINT, _term)
+        log("feeder started")
+        while not self.stop:
+            try:
+                self.tick()
+            except Exception as e:  # noqa: BLE001 -- the daemon must not die on one bad tick
+                log(f"TICK ERROR {type(e).__name__}: {e}")
+            time.sleep(1)
+        if self.job:
+            self.stop_job("feeder shutting down", requeue=True, wait=True)
+        log("feeder stopped")
+
+
+# ---------------------------------------------------------------- CLI
+def cmd_status(short: bool) -> None:
+    try:
+        s = json.loads((STATE / "status.json").read_text())
+    except (OSError, ValueError):
+        print("gpu-feeder: no status yet (is gpu-feeder.service running?)")
+        return
+    age = now() - s["t"]
+    fed = report_numbers(time.strftime("%Y%m%d"))
+    j = s.get("job")
+    if short:
+        jt = f"{j['id']} ({'frozen' if j['frozen'] else 'running'}, {j['running_min']} min)" if j else "none"
+        print(f"GPU {s['util']:.0f}% {s['temp']:.0f}C · today {fed.get('avg_util', 0):.0f}% avg · {s['state']} ({s['reason']})\n"
+              f"job: {jt} · queue {s['queued']} · done {s['done']} · failed {s['failed']}\n"
+              f"vLLM {s['vllm']}{' (night)' if s['night_stopped'] else ''} · RAM free {s['mem_avail_gib']}G · disk {s['disk_free_gb']} GB"
+              + (" · PAUSED" if s["paused"] else "") + (f" · STALE {age:.0f}s" if age > 30 else ""))
+    else:
+        print(json.dumps({**s, "status_age_s": round(age), "today": fed}, indent=1))
+
+
+def report_numbers(day: str) -> dict:
+    f = SAMPLES / f"feeder-{day}.csv"
+    try:
+        rows = list(csv.DictReader(open(f)))
+    except OSError:
+        return {}
+    if not rows:
+        return {}
+    util = [float(r["util"]) for r in rows]
+    by_state: dict[str, int] = {}
+    idle_why: dict[str, int] = {}
+    for r in rows:
+        by_state[r["state"]] = by_state.get(r["state"], 0) + 1
+        if r["state"] == "idle":
+            k = re.sub(r"\(.*?\)", "", r["reason"]).strip()
+            idle_why[k] = idle_why.get(k, 0) + 1
+    n = len(rows)
+    return {"samples": n, "hours": round(n * 10 / 3600, 1), "avg_util": sum(util) / n,
+            "time_at_90": 100 * sum(1 for u in util if u >= 90) / n,
+            "by_state": {k: round(100 * v / n, 1) for k, v in sorted(by_state.items(), key=lambda x: -x[1])},
+            "idle_reasons": {k: round(100 * v / n, 1) for k, v in sorted(idle_why.items(), key=lambda x: -x[1])}}
+
+
+def cmd_report(day: str) -> None:
+    r = report_numbers(day)
+    if not r:
+        print(f"no feeder samples for {day}")
+        return
+    print(f"{day}: {r['hours']} h sampled · avg GPU {r['avg_util']:.1f}% · at >=90% {r['time_at_90']:.1f}% of the time")
+    print("time by state:", ", ".join(f"{k} {v}%" for k, v in r["by_state"].items()))
+    if r["idle_reasons"]:
+        print("idle because:", ", ".join(f"{k} {v}%" for k, v in r["idle_reasons"].items()))
+    done = [read_spec(p) for p in DONE.glob("*.json")]
+    today = [d for d in done if d and time.strftime("%Y%m%d", time.localtime(d.get("finished", 0))) == day]
+    fams: dict[str, int] = {}
+    for d in today:
+        fams[d["family"]] = fams.get(d["family"], 0) + 1
+    print("jobs finished:", ", ".join(f"{k} {v}" for k, v in fams.items()) or "none")
+
+
+def cmd_list() -> None:
+    for name, d in (("running", RUN), ("queued", Q), ("failed", FAIL), ("done", DONE)):
+        specs = [read_spec(p) for p in d.glob("*.json")]
+        specs = [s for s in specs if s]
+        print(f"{name}: {len(specs)}")
+        for s in sorted(specs, key=lambda s: s.get("created", 0))[-12:]:
+            label = s["id"] if not s.get("private") else f"{s['id']} (private)"
+            print(f"  {label:44s} {s['family']:11s} need {s['need_gib']}G attempts {s.get('attempts', 0)}")
+
+
+def cmd_conform(spec_path: str) -> int:
+    """Contract test: start, freeze 10 s, thaw, SIGTERM -> expect exit within 50 s; restart -> expect RESUME; stop."""
+    spec = json.loads(Path(spec_path).read_text())
+    logf = LOGS / f"conform-{spec['id']}.log"
+    def launch():
+        fh = open(logf, "a")
+        return subprocess.Popen([str(GPU_JOB), "--filler", "--need", f"{spec['need_gib']}G", "--wait", "120",
+                                 "--label", f"conform:{spec['id']}", "--", *spec["cmd"]],
+                                cwd=spec.get("cwd") or str(FEED), stdout=fh, stderr=subprocess.STDOUT,
+                                start_new_session=True), fh
+    def child(pid):
+        for _ in range(60):
+            for r in ledger():
+                if int(r["pid"]) == pid and r.get("child"):
+                    return int(r["child"])
+            time.sleep(1)
+        return None
+    ok = True
+    p, fh = launch()
+    pg = child(p.pid)
+    print(f"started; child group {pg}")
+    time.sleep(int(os.environ.get("CONFORM_RUN_S", "120")))
+    if p.poll() is not None:
+        print(f"FAIL: job exited early rc={p.returncode}"); return 1
+    os.killpg(pg, signal.SIGSTOP); print("frozen 10 s"); time.sleep(10)
+    os.killpg(pg, signal.SIGCONT); print("thawed"); time.sleep(20)
+    t0 = now(); os.kill(p.pid, signal.SIGTERM)
+    try:
+        p.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        print("FAIL: did not exit within 60 s of SIGTERM"); p.kill(); return 1
+    fh.close()
+    txt = logf.read_text()
+    ck = "CHECKPOINT" in txt
+    print(f"exit after {now() - t0:.0f}s; CHECKPOINT line: {ck}")
+    ok &= ck
+    p, fh = launch(); child(p.pid); time.sleep(60)
+    txt = logf.read_text()
+    res = "RESUME" in txt.split("CHECKPOINT")[-1]
+    print(f"RESUME line after restart: {res}")
+    ok &= res
+    os.kill(p.pid, signal.SIGTERM); p.wait(timeout=90); fh.close()
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def cmd_submit(rest: list[str]) -> int:
+    """gpu-feeder submit --id ID --need 75G [--vllm off] [--batch NAME] [--family batch] [--disk 10] [--cwd DIR]
+    [--private] [--urgent] -- cmd args...   Queue one job. The job must follow the contract: exit 0 done, 3 checkpointed."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="gpu-feeder submit")
+    ap.add_argument("--id", required=True); ap.add_argument("--need", required=True)
+    ap.add_argument("--vllm", choices=["on", "off"], default="on"); ap.add_argument("--batch", default="")
+    ap.add_argument("--family", default="batch"); ap.add_argument("--disk", type=float, default=0)
+    ap.add_argument("--cwd", default=os.getcwd()); ap.add_argument("--private", action="store_true")
+    ap.add_argument("--urgent", action="store_true", help="operator-initiated vLLM-off job: start the big phase once the LLM is quiet, no batch wait")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER)
+    a = ap.parse_args(rest)
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd:
+        ap.error("no command after --")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", a.id):
+        ap.error("--id: letters, digits, . _ - only")
+    if any((d / f"{a.id}.json").exists() for d in (Q, RUN)):
+        print(f"{a.id} is already queued or running"); return 1
+    spec = {"id": a.id, "family": a.family, "need_gib": float(a.need.rstrip("Gg")), "cmd": cmd, "cwd": a.cwd,
+            "disk_gib": a.disk, "created": now(), "attempts": 0}
+    if a.vllm == "off":
+        spec["vllm"] = "off"
+    if a.batch:
+        spec["batch"] = a.batch
+    if a.private:
+        spec["private"] = True
+    if a.urgent:
+        spec["urgent"] = True
+    (DONE / f"{a.id}.json").unlink(missing_ok=True)
+    (FAIL / f"{a.id}.json").unlink(missing_ok=True)
+    write_json(Q / f"{a.id}.json", spec)
+    print(f"queued {a.id} ({a.family}, need {spec['need_gib']:.0f}G, vLLM {a.vllm}{', batch ' + a.batch if a.batch else ''})")
+    return 0
+
+
+def cmd_wait(rest: list[str]) -> int:
+    """gpu-feeder wait --batch NAME [--timeout 24h]: block until every job of the batch is done or failed."""
+    if "--batch" not in rest:
+        print("usage: gpu-feeder wait --batch NAME [--timeout 24h]"); return 2
+    b = rest[rest.index("--batch") + 1]
+    tmo = parse_dur(rest[rest.index("--timeout") + 1]) if "--timeout" in rest else 86400
+    t_end = now() + tmo
+    def mine(d: Path) -> list[str]:
+        return [p.stem for p in d.glob("*.json") if (read_spec(p) or {}).get("batch") == b]
+    while now() < t_end:
+        if not mine(Q) and not mine(RUN):
+            done, failed = mine(DONE), mine(FAIL)
+            print(f"batch {b}: {len(done)} done, {len(failed)} failed" + (f" ({', '.join(failed)})" if failed else ""))
+            return 0 if not failed else 1
+        time.sleep(15)
+    print(f"batch {b}: timed out with {len(mine(Q)) + len(mine(RUN))} job(s) left"); return 3
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__); return 0
+    for d in (Q, RUN, DONE, FAIL, FAM, STATE, LOGS, OUT):
+        d.mkdir(parents=True, exist_ok=True)
+    c, rest = argv[0], argv[1:]
+    if c == "run":
+        Feeder().run()
+    elif c == "status":
+        cmd_status("--short" in rest)
+    elif c == "report":
+        cmd_report(rest[0] if rest else time.strftime("%Y%m%d"))
+    elif c == "pause":
+        until = now() + parse_dur(rest[0] if rest else "2h")
+        write_json(STATE / "pause.json", {"until": until})
+        print(f"paused until {time.strftime('%H:%M', time.localtime(until))}; the filler is stopped and its memory freed")
+    elif c == "resume":
+        (STATE / "pause.json").unlink(missing_ok=True); print("resumed")
+    elif c == "wake":
+        STATE.mkdir(parents=True, exist_ok=True)
+        WAKE_REQ.touch(); print("waking vLLM: usually about 2 minutes (it evicts any filler and checks memory first)")
+    elif c == "sleep":
+        SLEEP_REQ.touch(); print("vLLM will stop within a few seconds unless requests or lanes are running; "
+                                 "the next request wakes it (about 2 minutes)")
+    elif c == "list":
+        cmd_list()
+    elif c == "weights":
+        cur = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+        w = cur.setdefault("weights", dict(DEFAULTS["weights"]))
+        for kv in rest:
+            k, v = kv.split("="); w[k] = float(v)
+        write_json(CONFIG, cur); print("weights:", w)
+    elif c == "submit":
+        return cmd_submit(rest)
+    elif c == "wait":
+        return cmd_wait(rest)
+    elif c == "conform":
+        return cmd_conform(rest[0])
+    else:
+        print(__doc__); return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

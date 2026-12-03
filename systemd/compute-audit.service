@@ -1,0 +1,9 @@
+[Unit]
+Description=compute-audit: sample who uses CPU/GPU and whether it went through gpu-job
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/python3 %h/keep-spark-busy/bin/compute-audit
+# Environment=KSB_PROJECTS_ROOT=%h/projects
+# Environment=KSB_PRIVATE_PROJECTS=

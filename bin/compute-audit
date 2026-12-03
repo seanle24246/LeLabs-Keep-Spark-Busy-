@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""compute-audit: who is using the box's CPU and GPU, and did it go through the queue?
+
+  compute-audit [-v]                  sample now (5 s CPU window), append to <state>/logs/compute-audit-YYYYMMDD.jsonl
+  compute-audit --report [YYYYMMDD]   core-hours per project, managed vs unmanaged, top unmanaged commands
+  compute-audit --flag [YYYYMMDD]     append a notice to each project's notice file if it ran >= FLAG_CH unmanaged
+                                      core-hours that day
+
+"Managed" = running under gpu-job (any ancestor is in its ledger or is a gpu-job process) or under gpu-feeder.
+"Heavy"   = at least 1 core busy over the sample window, or a GPU compute process.
+Project   = the first directory under KSB_PROJECTS_ROOT that the process's cwd is in ("other" outside the root).
+            Projects in KSB_PRIVATE_PROJECTS are named, never inspected further (no command names recorded).
+Records hold command names only (no arguments), so no prompts, paths or message text are ever logged.
+
+CONFIG (environment):
+  KSB_STATE_DIR          gpu-job ledger + logs/ (default ~/.local/state/keep-spark-busy)
+  KSB_PROJECTS_ROOT      directory whose children are "projects" (default $HOME)
+  KSB_PRIVATE_PROJECTS   comma-separated project names never inspected (default: none)
+  KSB_AUDIT_EXEMPT       comma-separated projects never flagged (default: none)
+  KSB_AUDIT_NOTICE_FILE  file name inside a project dir that --flag appends to, if it exists (default INBOX.md)
+  KSB_AUDIT_FLAG_CH      unmanaged core-hours per day before a project is flagged (default 2.0)
+  KSB_AUDIT_INTERVAL_MIN sampling cadence in minutes; each sample stands for this long in the report (default 5)
+"""
+import collections
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def _list(var):
+    return {x.strip() for x in os.environ.get(var, "").split(",") if x.strip()}
+
+
+HOME = os.path.expanduser("~")
+STATE = os.path.expanduser(os.environ.get("KSB_STATE_DIR", "~/.local/state/keep-spark-busy"))
+ROOT = os.path.abspath(os.path.expanduser(os.environ.get("KSB_PROJECTS_ROOT", HOME))).rstrip("/")
+LEDGER = os.path.join(STATE, "gpu-job.ledger.json")
+LOGDIR = os.path.join(STATE, "logs")
+PRIVATE = _list("KSB_PRIVATE_PROJECTS")
+EXEMPT = _list("KSB_AUDIT_EXEMPT")
+NOTICE_FILE = os.environ.get("KSB_AUDIT_NOTICE_FILE", "INBOX.md")
+SAMPLE_S = 5.0
+HZ = os.sysconf("SC_CLK_TCK")
+FLAG_CH = float(os.environ.get("KSB_AUDIT_FLAG_CH", "2.0"))           # unmanaged core-hours in a day before a notice
+INTERVAL_MIN = float(os.environ.get("KSB_AUDIT_INTERVAL_MIN", "5"))  # timer cadence
+SERVICES = ("agent", "vllm", "scheduler")
+AGENT_CLIS = ("claude", "codex", "opencode", "aider", "gemini")
+
+
+def procs():
+    out = {}
+    for d in glob.glob("/proc/[0-9]*"):
+        pid = int(d[6:])
+        try:
+            with open(d + "/stat") as f:
+                st = f.read()
+            r = st.rsplit(")", 1)[1].split()
+            comm = st[st.index("(") + 1:st.rindex(")")]
+            out[pid] = {"ppid": int(r[1]), "ticks": int(r[11]) + int(r[12]), "nice": int(r[16]), "comm": comm}
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+
+def project_of(pid):
+    try:
+        cwd = os.readlink("/proc/%d/cwd" % pid)
+    except OSError:
+        return "?"
+    if cwd.startswith(ROOT + "/"):
+        return cwd[len(ROOT) + 1:].split("/", 1)[0]
+    return "other"
+
+
+def cmdline0(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            parts = f.read().split(b"\0")
+        return [p.decode(errors="replace") for p in parts if p]
+    except OSError:
+        return []
+
+
+def classify_service(pid, comm, args):
+    a0 = os.path.basename(args[0]) if args else comm
+    joined = " ".join(args[:3])
+    if a0 in AGENT_CLIS or any("/bin/%s" % c in joined for c in AGENT_CLIS):
+        return "agent"          # coding-agent CLI itself (its children are attributed normally)
+    if "vllm" in joined or comm.startswith("VLLM") or "EngineCore" in comm:
+        return "vllm"
+    if "gpu-feeder" in joined or "gpu-job" in joined:
+        return "scheduler"
+    return None
+
+
+def sample():
+    a = procs()
+    time.sleep(SAMPLE_S)
+    b = procs()
+    try:
+        ledger_pids = {int(r["pid"]) for r in json.load(open(LEDGER))}
+    except Exception:
+        ledger_pids = set()
+    gpu_pids = set()
+    try:
+        q = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=10).stdout
+        gpu_pids = {int(x) for x in q.split() if x.strip().isdigit()}
+    except Exception:
+        pass
+
+    def managed(pid):
+        seen = 0
+        while pid > 1 and seen < 64:
+            if pid in ledger_pids:
+                return True
+            args = cmdline0(pid)
+            if any("gpu-job" in x or "gpu-feeder" in x for x in args[:3]):
+                return True
+            pid = b.get(pid, {}).get("ppid", 0)
+            seen += 1
+        return False
+
+    rows = []
+    for pid, p in b.items():
+        cores = (p["ticks"] - a[pid]["ticks"]) / HZ / SAMPLE_S if pid in a else 0.0
+        on_gpu = pid in gpu_pids
+        if cores < 1.0 and not on_gpu:
+            continue
+        project = project_of(pid)
+        args = [] if project in PRIVATE else cmdline0(pid)
+        svc = classify_service(pid, p["comm"], args)
+        rows.append({"project": project, "comm": p["comm"] if project not in PRIVATE else "(private)",
+                     "cores": round(cores, 2), "gpu": on_gpu, "nice": p["nice"],
+                     "managed": managed(pid), "service": svc})
+    rec = {"t": int(time.time()), "load1": round(os.getloadavg()[0], 1), "rows": rows}
+    os.makedirs(LOGDIR, exist_ok=True)
+    with open(os.path.join(LOGDIR, "compute-audit-%s.jsonl" % time.strftime("%Y%m%d")), "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def report(day):
+    p = os.path.join(LOGDIR, "compute-audit-%s.jsonl" % day)
+    try:
+        recs = [json.loads(l) for l in open(p)]
+    except OSError:
+        print("no audit data for", day)
+        return
+    hrs = INTERVAL_MIN / 60.0
+    per = collections.defaultdict(lambda: {"managed": 0.0, "unmanaged": 0.0, "niced": 0.0, "gpu_samples": 0})
+    cmds = collections.Counter()
+    for r in recs:
+        for x in r["rows"]:
+            if x.get("service") in SERVICES:
+                continue
+            k = per[x["project"]]
+            ch = x["cores"] * hrs
+            if x["managed"]:
+                k["managed"] += ch
+            else:
+                k["unmanaged"] += ch
+                if x["nice"] >= 10:
+                    k["niced"] += ch
+                cmds[(x["project"], x["comm"])] += ch
+            if x["gpu"] and not x["managed"]:
+                k["gpu_samples"] += 1
+    print("%s: %d samples (every %g min)" % (day, len(recs), INTERVAL_MIN))
+    print("%-14s %10s %12s %12s %10s" % ("project", "managed", "unmanaged", "(of it niced)", "GPU-unmgd"))
+    for pr, k in sorted(per.items(), key=lambda kv: -(kv[1]["managed"] + kv[1]["unmanaged"])):
+        print("%-14s %8.1fch %10.1fch %10.1fch %8d" % (pr, k["managed"], k["unmanaged"], k["niced"], k["gpu_samples"]))
+    print("core-hours (ch). Top unmanaged commands:")
+    for (pr, c), ch in cmds.most_common(8):
+        print("  %-12s %-20s %6.1f ch" % (pr, c, ch))
+
+
+def flag(day):
+    p = os.path.join(LOGDIR, "compute-audit-%s.jsonl" % day)
+    try:
+        recs = [json.loads(l) for l in open(p)]
+    except OSError:
+        return
+    hrs = INTERVAL_MIN / 60.0
+    un = collections.defaultdict(float)
+    top = collections.defaultdict(collections.Counter)
+    for r in recs:
+        for x in r["rows"]:
+            if x.get("service") or x["managed"]:
+                continue
+            un[x["project"]] += x["cores"] * hrs
+            top[x["project"]][x["comm"]] += x["cores"] * hrs
+    for pr, ch in un.items():
+        if ch < FLAG_CH or pr in PRIVATE or pr in EXEMPT or pr in ("other", "?"):
+            continue
+        notice = os.path.join(ROOT, pr, NOTICE_FILE)
+        if not os.path.exists(notice):
+            continue
+        cmds = ", ".join("%s %.1f ch" % (c, v) for c, v in top[pr].most_common(3))
+        with open(notice, "a") as f:
+            f.write("\n## %s — compute-audit: %.1f core-hours ran outside the queue\n"
+                    "Top: %s. Run CPU-heavy work through `gpu-job --need 1G --cpus N -- cmd` "
+                    "(GPU work: `gpu-job --need <G>` or the feeder). "
+                    "If a job can't be queued, say why.\n" % (time.strftime("%Y-%m-%d"), ch, cmds))
+        print("flagged", pr, round(ch, 1))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] == "--flag":
+        flag(sys.argv[2] if len(sys.argv) > 2 else time.strftime("%Y%m%d"))
+        sys.exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] == "--report":
+        report(sys.argv[2] if len(sys.argv) > 2 else time.strftime("%Y%m%d"))
+    else:
+        r = sample()
+        if "-v" in sys.argv:
+            for x in sorted(r["rows"], key=lambda x: -x["cores"]):
+                print(x)

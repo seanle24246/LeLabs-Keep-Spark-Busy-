@@ -1,0 +1,23 @@
+# User unit. Needs a venv with fastapi, uvicorn and httpx: python3 -m venv ~/keep-spark-busy/.venv &&
+#   ~/keep-spark-busy/.venv/bin/pip install fastapi uvicorn httpx
+# Point foreground (interactive) clients at http://127.0.0.1:8889/priority/v1 and agents/batch at :8889/v1.
+[Unit]
+Description=Foreground/background priority proxy in front of vLLM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/keep-spark-busy/proxy
+Environment=PYTHONUNBUFFERED=1
+Environment=PROXY_UPSTREAM=http://127.0.0.1:8888
+Environment=PROXY_MAX_SLOTS=6
+Environment=PROXY_MAX_BACKGROUND_SLOTS=5
+Environment=PROXY_REQUEST_TIMEOUT=1800
+# Environment=PROXY_ADMIN_TOKEN_FILE=%h/.config/keep-spark-busy/admin-token
+ExecStart=%h/keep-spark-busy/.venv/bin/python -m uvicorn priority_proxy:app --host 127.0.0.1 --port 8889
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
