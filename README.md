@@ -1,6 +1,6 @@
-# keep-spark-busy
+# LeLabs-Keep-Spark-Busy
 
-Keep your DGX Spark busy: run many agents and jobs on one GB10 without wedging it.
+A scheduler that keeps your DGX Spark busy: run many agents and jobs on one GB10 without wedging it.
 
 ## The problem
 
